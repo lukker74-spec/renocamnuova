@@ -65,21 +65,18 @@ class NeuralSuperResEngine(private val context: Context) {
             2 -> 0.25f
             else -> 0.36f
         }
-        // FIX v26: riduce l'over-sharpening quando l'ISP è già in EDGE_MODE_HIGH_QUALITY
-        // e mantiene leggera la GPU quando è attivo TFLite SR
-        val ispFactor = if (aiPreset.isTfliteSr) 0.65f else if (activeHardwareExtension == null) 0.80f else 0.92f
-        val zoomClarityBonus = if (isHighZoom) 0.12f else if (isTeleLens) 0.05f else 0.0f
-        val clarityGain = (when (level) {
-            1 -> 0.14f + zoomClarityBonus
-            2 -> 0.22f + zoomClarityBonus
-            else -> 0.30f + zoomClarityBonus
-        }) * ispFactor
-        val zoomSharpBonus = if (isHighZoom) 0.16f else if (isTeleLens) 0.06f else 0.0f
-        val fineSharpGain = (when (level) {
-            1 -> 0.22f + zoomSharpBonus
-            2 -> 0.34f + zoomSharpBonus
-            else -> 0.46f + zoomSharpBonus
-        }) * ispFactor
+        val zoomClarityBonus = if (isHighZoom) 0.14f else if (isTeleLens) 0.06f else 0.0f
+        val clarityGain = when (level) {
+            1 -> 0.18f + zoomClarityBonus
+            2 -> 0.28f + zoomClarityBonus
+            else -> 0.38f + zoomClarityBonus
+        }
+        val zoomSharpBonus = if (isHighZoom) 0.20f else if (isTeleLens) 0.08f else 0.0f
+        val fineSharpGain = when (level) {
+            1 -> 0.30f + zoomSharpBonus
+            2 -> 0.46f + zoomSharpBonus
+            else -> 0.62f + zoomSharpBonus
+        }
         val vibrance = when (level) {
             1 -> 0.12f
             2 -> 0.20f
@@ -133,7 +130,7 @@ class NeuralSuperResEngine(private val context: Context) {
         if (!aiPreset.isEnabled) {
             parts.add(if (isTeleLens) "Tele (AI Off)" else "Ottica Pura (AI Off)")
         } else if (aiPreset.isTfliteSr) {
-            val (srBmp, srLabel) = tfliteRunner.enhanceBitmapAdaptive(working, displayZoom)
+            val (srBmp, srLabel) = tfliteRunner.enhanceBitmapResidual(working, displayZoom)
             val secStr = String.format(Locale.US, "%.2fs", (SystemClock.elapsedRealtime() - t0) / 1000.0)
             if (srBmp != null) {
                 if (srBmp !== working && working !== sourceFrame && !working.isRecycled) working.recycle()

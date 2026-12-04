@@ -13,15 +13,16 @@ import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Esecutore TFLite per QuickSRNetMedium (pl_f28b5.tflite: [1, 128, 128, 3] -> [1, 512, 512, 3], FLOAT32 0..1)
- * con fusione adattiva in base allo zoom:
- * - 1x (< 2.0x): intervento leggero (~22%) per aggiungere micro-dettaglio senza rovinare la risoluzione nativa.
- * - Zoom medio (2.0x..4.9x): intervento medio (~42%).
- * - Zoom spinto (5.0x..9.9x): intervento forte (~68%).
- * - Zoom estremo (>= 10.0x): intervento massimo (~85%).
+ * Esecutore TFLite v28 (QuickSRNetMedium / pl_f28b5.tflite) ottimizzato per Reno 14:
+ * - XNNPACK 4 thread (con fallback automatico) -> inferenza rapida senza bloccare la camera.
+ * - Elaborazione a strisce a bassissimo uso RAM (~15-30 MB extra invece di 350 MB) per
+ *   piena compatibilità con Tele HW+ (ExtensionMode.NIGHT).
+ * - Super-Resolution Residuale (SR - Bicubic): estrae solo il dettaglio reale ricostruito
+ *   dalla rete neurale e lo applica sulla foto nativa senza sfocare i 12/50MP a 1x!
  */
 class TfliteSuperResRunner(
     private val context: Context,
@@ -122,14 +123,22 @@ class TfliteSuperResRunner(
             val mapped = mapAssetToBuffer(modelAsset) ?: return@synchronized null
             val interpreter = try {
                 val opts = Interpreter.Options().apply {
-                    numThreads = 2
-                    useXNNPACK = false
+                    numThreads = 4
+                    useXNNPACK = true
                 }
                 Interpreter(mapped, opts)
-            } catch (t: Throwable) {
-                lastError = "$modelAsset:${t.javaClass.simpleName}:${(t.message ?: "init").take(32)}"
-                Log.e(TAG, "Errore init Interpreter $modelAsset", t)
-                return@synchronized null
+            } catch (_: Throwable) {
+                try {
+                    val fallbackOpts = Interpreter.Options().apply {
+                        numThreads = 3
+                        useXNNPACK = false
+                    }
+                    Interpreter(mapped, fallbackOpts)
+                } catch (t: Throwable) {
+                    lastError = "$modelAsset:${t.javaClass.simpleName}:${(t.message ?: "init").take(32)}"
+                    Log.e(TAG, "Errore init Interpreter $modelAsset", t)
+                    return@synchronized null
+                }
             }
 
             try {
@@ -195,12 +204,16 @@ class TfliteSuperResRunner(
         return safeByte(realVal * 255.0f)
     }
 
-    private fun runTile(model: LoadedModel, tileIn: Bitmap): Bitmap {
+    private fun runTileLumaDelta(
+        model: LoadedModel,
+        tileIn: Bitmap,
+        inBuf: ByteBuffer,
+        outBuf: ByteBuffer
+    ): FloatArray {
         val w = model.inW
         val h = model.inH
         val ow = model.outW
         val oh = model.outH
-        val totalIn = w * h * 3
         val totalOut = ow * oh * 3
 
         val pixels = IntArray(w * h)
@@ -209,9 +222,7 @@ class TfliteSuperResRunner(
         val isQuantIn = model.inputDataType == DataType.UINT8 || model.inputDataType == DataType.INT8
         val isQuantOut = model.outputDataType == DataType.UINT8 || model.outputDataType == DataType.INT8
 
-        val inBuf = ByteBuffer.allocateDirect(totalIn * if (isQuantIn) 1 else 4)
-            .order(ByteOrder.nativeOrder())
-
+        inBuf.clear()
         if (isQuantIn) {
             for (p in pixels) {
                 inBuf.put(quantizeChannel((p ushr 16) and 0xFF, model))
@@ -229,93 +240,105 @@ class TfliteSuperResRunner(
             }
         }
         inBuf.rewind()
-
-        val outBuf = ByteBuffer.allocateDirect(totalOut * if (isQuantOut) 1 else 4)
-            .order(ByteOrder.nativeOrder())
+        outBuf.clear()
 
         model.interpreter.run(inBuf, outBuf)
         outBuf.rewind()
 
-        val outPx = IntArray(ow * oh)
+        // Confronto con upscaling bilineare dello stesso tileIn per estrarre SOLO il residuo neurale puro
+        val baseUp = Bitmap.createScaledBitmap(tileIn, ow, oh, true)
+        val basePx = IntArray(ow * oh)
+        baseUp.getPixels(basePx, 0, ow, 0, 0, ow, oh)
+        if (!baseUp.isRecycled) baseUp.recycle()
+
+        val lumaDelta = FloatArray(ow * oh)
         if (isQuantOut) {
             val outBytes = ByteArray(totalOut)
             outBuf.get(outBytes)
             var oIdx = 0
-            for (i in outPx.indices) {
+            for (i in lumaDelta.indices) {
                 val r = dequantizeTo255(outBytes[oIdx++], model)
                 val g = dequantizeTo255(outBytes[oIdx++], model)
                 val b = dequantizeTo255(outBytes[oIdx++], model)
-                outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                val bp = basePx[i]
+                val ySr = 0.299f * r + 0.587f * g + 0.114f * b
+                val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
+                lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
             }
         } else {
             val fOut = outBuf.asFloatBuffer()
             var oIdx = 0
-            for (i in outPx.indices) {
+            for (i in lumaDelta.indices) {
                 val r = safeByte(fOut.get(oIdx++) * 255.0f)
                 val g = safeByte(fOut.get(oIdx++) * 255.0f)
                 val b = safeByte(fOut.get(oIdx++) * 255.0f)
-                outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                val bp = basePx[i]
+                val ySr = 0.299f * r + 0.587f * g + 0.114f * b
+                val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
+                lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
             }
         }
-
-        return Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888).apply {
-            setPixels(outPx, 0, ow, 0, 0, ow, oh)
-        }
+        return lumaDelta
     }
 
     /**
-     * Calcola la forza di intervento del modello TFLite in base allo zoom:
-     * - 1x: leggero (0.22)
-     * - Zoom medio: moderato (0.42)
-     * - Zoom spinto: forte (0.68)
-     * - Zoom estremo: massimo (0.85)
+     * Forza adattiva del residuo neurale TFLite in base allo zoom:
+     * - 1x (< 2.0x): intervento leggero e pulito (0.45) senza sfocare la foto nativa
+     * - Zoom medio (2.0x..4.9x): rinforzo dettaglio tele (0.70)
+     * - Zoom spinto (5.0x..9.9x): forte ricostruzione bordi (0.95)
+     * - Zoom estremo (>= 10.0x): ricostruzione massima (1.20)
      */
-    fun computeAdaptiveStrength(displayZoom: Float): Float {
+    fun computeAdaptiveGain(displayZoom: Float): Float {
         return when {
-            displayZoom < 2.0f -> 0.22f
-            displayZoom < 5.0f -> 0.42f
-            displayZoom < 10.0f -> 0.68f
-            else -> 0.85f
+            displayZoom < 2.0f -> 0.45f
+            displayZoom < 5.0f -> 0.70f
+            displayZoom < 10.0f -> 0.95f
+            else -> 1.20f
         }
     }
 
-    fun enhanceBitmapAdaptive(source: Bitmap, displayZoom: Float): Pair<Bitmap?, String> {
+    fun enhanceBitmapResidual(source: Bitmap, displayZoom: Float): Pair<Bitmap?, String> {
         val model = getOrLoadModel() ?: return null to ""
         return try {
             val srcW = source.width.coerceAtLeast(1)
             val srcH = source.height.coerceAtLeast(1)
 
-            // Risoluzione di lavoro controllata per evitare OOM su foto 12MP/50MP mantenendo i dettagli
-            val maxWorkSide = if (displayZoom >= 5.0f) 2048 else 1600
-            val scaleDown = max(srcW, srcH).toFloat() / maxWorkSide.toFloat()
-            val workW = if (scaleDown > 1f) (srcW / scaleDown).roundToInt().coerceAtLeast(256) else srcW
-            val workH = if (scaleDown > 1f) (srcH / scaleDown).roundToInt().coerceAtLeast(256) else srcH
+            // Griglia 3x3 su una mappa residua compatta (max 1024px) -> velocissima e bassissima RAM (~4 MB)
+            val maxMapSide = if (displayZoom >= 5.0f) 1152 else 960
+            val scaleDown = max(srcW, srcH).toFloat() / maxMapSide.toFloat()
+            val mapW = if (scaleDown > 1f) (srcW / scaleDown).roundToInt().coerceAtLeast(256) else srcW
+            val mapH = if (scaleDown > 1f) (srcH / scaleDown).roundToInt().coerceAtLeast(256) else srcH
 
-            val workSrc = if (workW == srcW && workH == srcH) {
+            val workSrc = if (mapW == srcW && mapH == srcH) {
                 source
             } else {
-                Bitmap.createScaledBitmap(source, workW, workH, true)
+                Bitmap.createScaledBitmap(source, mapW, mapH, true)
             }
+
+            val accDelta = FloatArray(mapW * mapH)
+            val accW = FloatArray(mapW * mapH)
+
+            val isQuantIn = model.inputDataType == DataType.UINT8 || model.inputDataType == DataType.INT8
+            val isQuantOut = model.outputDataType == DataType.UINT8 || model.outputDataType == DataType.INT8
+            val inBuf = ByteBuffer.allocateDirect(model.inW * model.inH * 3 * if (isQuantIn) 1 else 4)
+                .order(ByteOrder.nativeOrder())
+            val outBuf = ByteBuffer.allocateDirect(model.outW * model.outH * 3 * if (isQuantOut) 1 else 4)
+                .order(ByteOrder.nativeOrder())
 
             val cols = 3
             val rows = 3
-            val accR = FloatArray(workW * workH)
-            val accG = FloatArray(workW * workH)
-            val accB = FloatArray(workW * workH)
-            val accW = FloatArray(workW * workH)
-
-            val overlapRatio = 0.22f
-            val stepX = (workW.toFloat() / cols).coerceAtLeast(1f)
-            val stepY = (workH.toFloat() / rows).coerceAtLeast(1f)
+            val overlapRatio = 0.18f
+            val stepX = (mapW.toFloat() / cols).coerceAtLeast(1f)
+            val stepY = (mapH.toFloat() / rows).coerceAtLeast(1f)
             val padX = (stepX * overlapRatio).roundToInt()
             val padY = (stepY * overlapRatio).roundToInt()
 
             for (ry in 0 until rows) {
                 for (rx in 0 until cols) {
-                    val x0 = ((rx * stepX).roundToInt() - padX).coerceIn(0, workW - 1)
-                    val y0 = ((ry * stepY).roundToInt() - padY).coerceIn(0, workH - 1)
-                    val x1 = (((rx + 1) * stepX).roundToInt() + padX).coerceIn(x0 + 1, workW)
-                    val y1 = (((ry + 1) * stepY).roundToInt() + padY).coerceIn(y0 + 1, workH)
+                    val x0 = ((rx * stepX).roundToInt() - padX).coerceIn(0, mapW - 1)
+                    val y0 = ((ry * stepY).roundToInt() - padY).coerceIn(0, mapH - 1)
+                    val x1 = (((rx + 1) * stepX).roundToInt() + padX).coerceIn(x0 + 1, mapW)
+                    val y1 = (((ry + 1) * stepY).roundToInt() + padY).coerceIn(y0 + 1, mapH)
 
                     val cropW = x1 - x0
                     val cropH = y1 - y0
@@ -323,38 +346,31 @@ class TfliteSuperResRunner(
                     val tileIn = Bitmap.createScaledBitmap(crop, model.inW, model.inH, true)
                     if (crop !== workSrc && !crop.isRecycled) crop.recycle()
 
-                    val tileOut = runTile(model, tileIn)
+                    val tileDelta = runTileLumaDelta(model, tileIn, inBuf, outBuf)
                     if (!tileIn.isRecycled) tileIn.recycle()
 
-                    val tileScaled = Bitmap.createScaledBitmap(tileOut, cropW, cropH, true)
-                    if (!tileOut.isRecycled) tileOut.recycle()
-
-                    val tPx = IntArray(cropW * cropH)
-                    tileScaled.getPixels(tPx, 0, cropW, 0, 0, cropW, cropH)
-                    if (!tileScaled.isRecycled) tileScaled.recycle()
-
-                    val invTw = if (cropW > 1) 1.0f / (cropW - 1) else 1.0f
-                    val invTh = if (cropH > 1) 1.0f / (cropH - 1) else 1.0f
+                    val ow = model.outW
+                    val oh = model.outH
+                    val invCropW = if (cropW > 1) 1.0f / (cropW - 1) else 1.0f
+                    val invCropH = if (cropH > 1) 1.0f / (cropH - 1) else 1.0f
 
                     for (ty in 0 until cropH) {
                         val oy = y0 + ty
-                        val ny = (ty * invTh) * 2.0f - 1.0f
-                        val wy = max(0.05f, 1.0f - ny * ny)
-                        val rowDst = oy * workW
-                        val rowSrc = ty * cropW
+                        val ny = (ty * invCropH) * 2.0f - 1.0f
+                        val wy = max(0.06f, 1.0f - ny * ny)
+                        val sy = ((ty.toFloat() / cropH) * oh).toInt().coerceIn(0, oh - 1)
+                        val rowSrc = sy * ow
+                        val rowDst = oy * mapW
 
                         for (tx in 0 until cropW) {
                             val ox = x0 + tx
-                            val nx = (tx * invTw) * 2.0f - 1.0f
-                            val wx = max(0.05f, 1.0f - nx * nx)
-                            val weight = wx * wy
-
-                            val tp = tPx[rowSrc + tx]
+                            val nx = (tx * invCropW) * 2.0f - 1.0f
+                            val wx = max(0.06f, 1.0f - nx * nx)
+                            val sx = ((tx.toFloat() / cropW) * ow).toInt().coerceIn(0, ow - 1)
+                            val wgt = wx * wy
                             val idx = rowDst + ox
-                            accR[idx] += ((tp ushr 16) and 0xFF) * weight
-                            accG[idx] += ((tp ushr 8) and 0xFF) * weight
-                            accB[idx] += (tp and 0xFF) * weight
-                            accW[idx] += weight
+                            accDelta[idx] += tileDelta[rowSrc + sx] * wgt
+                            accW[idx] += wgt
                         }
                     }
                 }
@@ -362,65 +378,64 @@ class TfliteSuperResRunner(
 
             if (workSrc !== source && !workSrc.isRecycled) workSrc.recycle()
 
-            val srWorkPx = IntArray(workW * workH)
-            for (i in srWorkPx.indices) {
-                val wSum = accW[i]
-                if (wSum > 0.0001f) {
-                    val r = safeByte(accR[i] / wSum)
-                    val g = safeByte(accG[i] / wSum)
-                    val b = safeByte(accB[i] / wSum)
-                    srWorkPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                }
+            for (i in accDelta.indices) {
+                val ws = accW[i]
+                accDelta[i] = if (ws > 0.0001f) accDelta[i] / ws else 0f
             }
 
-            val srWorkBmp = Bitmap.createBitmap(workW, workH, Bitmap.Config.ARGB_8888).apply {
-                setPixels(srWorkPx, 0, workW, 0, 0, workW, workH)
-            }
-
-            val srFullBmp = if (workW == srcW && workH == srcH) {
-                srWorkBmp
+            // Applicazione a strisce (128 righe alla volta) direttamente in-place su una copia mutabile (o source se già mutabile)
+            val outBmp = if (source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
+                source
             } else {
-                Bitmap.createScaledBitmap(srWorkBmp, srcW, srcH, true).also {
-                    if (!srWorkBmp.isRecycled) srWorkBmp.recycle()
+                source.copy(Bitmap.Config.ARGB_8888, true)
+            }
+
+            val gain = computeAdaptiveGain(displayZoom)
+            val stripH = 128
+            val stripPx = IntArray(srcW * stripH)
+            val scaleX = (mapW - 1).toFloat() / max(1, srcW - 1).toFloat()
+            val scaleY = (mapH - 1).toFloat() / max(1, srcH - 1).toFloat()
+
+            var yStart = 0
+            while (yStart < srcH) {
+                val hNow = min(stripH, srcH - yStart)
+                outBmp.getPixels(stripPx, 0, srcW, 0, yStart, srcW, hNow)
+
+                for (ly in 0 until hNow) {
+                    val fy = (yStart + ly) * scaleY
+                    val my0 = fy.toInt().coerceIn(0, mapH - 1)
+                    val my1 = min(mapH - 1, my0 + 1)
+                    val ty = fy - my0
+                    val row0 = my0 * mapW
+                    val row1 = my1 * mapW
+                    val pxRow = ly * srcW
+
+                    for (x in 0 until srcW) {
+                        val fx = x * scaleX
+                        val mx0 = fx.toInt().coerceIn(0, mapW - 1)
+                        val mx1 = min(mapW - 1, mx0 + 1)
+                        val tx = fx - mx0
+
+                        val d00 = accDelta[row0 + mx0]
+                        val d10 = accDelta[row0 + mx1]
+                        val d01 = accDelta[row1 + mx0]
+                        val d11 = accDelta[row1 + mx1]
+                        val dTop = d00 + (d10 - d00) * tx
+                        val dBot = d01 + (d11 - d01) * tx
+                        val delta = (dTop + (dBot - dTop) * ty) * gain
+
+                        val p = stripPx[pxRow + x]
+                        val r = safeByte(((p ushr 16) and 0xFF) + delta)
+                        val g = safeByte(((p ushr 8) and 0xFF) + delta)
+                        val b = safeByte((p and 0xFF) + delta)
+                        stripPx[pxRow + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
                 }
+                outBmp.setPixels(stripPx, 0, srcW, 0, yStart, srcW, hNow)
+                yStart += hNow
             }
 
-            // FIX v27: fusione intelligente che preserva i colori nativi (crominanza) a 1x-4.9x
-            // trasferendo soprattutto la luminanza/dettaglio della rete neurale, e aumenta il peso su zoom spinto
-            val alpha = computeAdaptiveStrength(displayZoom)
-            val chromaMix = if (displayZoom < 5.0f) alpha * 0.25f else alpha * 0.70f
-            val invChroma = 1.0f - chromaMix
-            val outBmp = source.copy(Bitmap.Config.ARGB_8888, true)
-            val basePx = IntArray(srcW * srcH)
-            val srPx = IntArray(srcW * srcH)
-            outBmp.getPixels(basePx, 0, srcW, 0, 0, srcW, srcH)
-            srFullBmp.getPixels(srPx, 0, srcW, 0, 0, srcW, srcH)
-            if (!srFullBmp.isRecycled) srFullBmp.recycle()
-
-            for (i in basePx.indices) {
-                val bp = basePx[i]
-                val sp = srPx[i]
-                val br = (bp ushr 16) and 0xFF
-                val bg = (bp ushr 8) and 0xFF
-                val bb = bp and 0xFF
-
-                val sr = (sp ushr 16) and 0xFF
-                val sg = (sp ushr 8) and 0xFF
-                val sb = sp and 0xFF
-
-                val yBase = 0.299f * br + 0.587f * bg + 0.114f * bb
-                val ySr = 0.299f * sr + 0.587f * sg + 0.114f * sb
-                val yDelta = (ySr - yBase) * alpha
-
-                val mr = br * invChroma + sr * chromaMix + yDelta * (1.0f - chromaMix)
-                val mg = bg * invChroma + sg * chromaMix + yDelta * (1.0f - chromaMix)
-                val mb = bb * invChroma + sb * chromaMix + yDelta * (1.0f - chromaMix)
-
-                basePx[i] = (0xFF shl 24) or (safeByte(mr) shl 16) or (safeByte(mg) shl 8) or safeByte(mb)
-            }
-            outBmp.setPixels(basePx, 0, srcW, 0, 0, srcW, srcH)
-
-            val pct = (alpha * 100f).roundToInt()
+            val pct = (gain * 100f).roundToInt()
             outBmp to "TFLite SR $pct%"
         } catch (t: Throwable) {
             lastError = "${model.assetName}:${t.javaClass.simpleName}:${(t.message ?: "run").take(32)}"

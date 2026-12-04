@@ -648,19 +648,22 @@ class FreshCameraEngine(
 
             isBinding.set(false)
 
-            // FIX v27 ZOOM: su Oppo ColorOS la CameraExtensionSession scarta il primo setZoomRatio
-            // inviato nei primi ~150ms. Riapplichiamo lo zoom a 220ms e 520ms se non è ancora allineato.
-            mainHandler.postDelayed({
-                val p = pendingZoomAfterBind ?: desiredZoomNow
-                if (boundRef === camera) applyClampedZoom(p)
-            }, 220L)
-            mainHandler.postDelayed({
-                val p = pendingZoomAfterBind
-                if (p != null && boundRef === camera) {
-                    applyClampedZoom(p)
-                    pendingZoomAfterBind = null
-                }
-            }, 520L)
+            // FIX v28 ZOOM: su Oppo ColorOS la CameraExtensionSession può impiegare fino a ~1s
+            // prima di accettare setZoomRatio(3.5f). Verifichiamo e riapplichiamo finché non si allinea!
+            val settleDelays = longArrayOf(150L, 380L, 750L, 1200L)
+            for (dMs in settleDelays) {
+                mainHandler.postDelayed({
+                    if (boundRef !== camera || isBinding.get()) return@postDelayed
+                    val target = pendingZoomAfterBind ?: return@postDelayed
+                    val cur = boundRef.cameraInfo.zoomState.value ?: return@postDelayed
+                    val clamped = target.coerceIn(cur.minZoomRatio, cur.maxZoomRatio)
+                    if (abs(cur.zoomRatio - clamped) > 0.08f) {
+                        boundRef.cameraControl.setZoomRatio(clamped)
+                    } else if (cur.maxZoomRatio > 1.05f || target <= 1.05f) {
+                        pendingZoomAfterBind = null
+                    }
+                }, dMs)
+            }
         } catch (e: Exception) {
             isBinding.set(false)
             currentBindSignature = null
@@ -714,34 +717,44 @@ class FreshCameraEngine(
         }
     }
 
+    fun setDisplayZoom(displayZoom: Float, activeLens: LensType) {
+        // Aggiorna anche lastBoundState così un eventuale rebind non torna mai a uno zoom vecchio
+        lastBoundState = lastBoundState?.copy(displayZoom = displayZoom, activeLens = activeLens)
+
+        val isLogicalSession = (activeExtensionModeId != null && currentBindSignature?.useLogical == true)
+        val targetHwRatio = when {
+            isLogicalSession -> displayZoom.coerceAtLeast(0.6f)
+            activeLens == LensType.TELE_50MP -> (displayZoom / 3.5f).coerceIn(1.0f, 120.0f / 3.5f)
+            activeLens == LensType.ULTRAWIDE -> 1.0f
+            activeLens == LensType.FRONT -> displayZoom.coerceIn(1.0f, 2.0f)
+            else -> displayZoom.coerceIn(1.0f, 3.45f)
+        }
+        setZoom(targetHwRatio)
+    }
+
     fun setZoom(ratio: Float) {
-        if (isBinding.get()) {
-            pendingZoomAfterBind = ratio
-            return
-        }
-        val cam = camera ?: run {
-            pendingZoomAfterBind = ratio
-            return
-        }
-        val zs = cam.cameraInfo.zoomState.value
-        if (zs == null) {
-            pendingZoomAfterBind = ratio
-            return
-        }
+        pendingZoomAfterBind = ratio
+        if (isBinding.get()) return
+        val cam = camera ?: return
+        val zs = cam.cameraInfo.zoomState.value ?: return
         currentMaxHwZoomRatio = zs.maxZoomRatio
         val clamped = ratio.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
-        pendingZoomAfterBind = clamped
         cam.cameraControl.setZoomRatio(clamped)
-        // Verifica di sicurezza per sessioni Extension Oppo che ignorano un singolo comando rapido
-        mainHandler.postDelayed({
-            if (camera === cam && !isBinding.get()) {
-                val cur = cam.cameraInfo.zoomState.value
-                val wanted = pendingZoomAfterBind
-                if (cur != null && wanted != null && abs(cur.zoomRatio - wanted.coerceIn(cur.minZoomRatio, cur.maxZoomRatio)) > 0.10f) {
-                    cam.cameraControl.setZoomRatio(wanted.coerceIn(cur.minZoomRatio, cur.maxZoomRatio))
+        // Doppia verifica anti-drop per CameraExtensionSession Oppo
+        for (dMs in longArrayOf(180L, 450L)) {
+            mainHandler.postDelayed({
+                if (camera === cam && !isBinding.get()) {
+                    val cur = cam.cameraInfo.zoomState.value
+                    val wanted = pendingZoomAfterBind
+                    if (cur != null && wanted != null) {
+                        val c = wanted.coerceIn(cur.minZoomRatio, cur.maxZoomRatio)
+                        if (abs(cur.zoomRatio - c) > 0.08f) {
+                            cam.cameraControl.setZoomRatio(c)
+                        }
+                    }
                 }
-            }
-        }, 180L)
+            }, dMs)
+        }
     }
 
     fun applyFocusPoint(x: Float, y: Float, w: Float, h: Float, keepLocked: Boolean) {
@@ -1029,15 +1042,18 @@ class FreshCameraEngine(
                                 }
                             }
 
-                            enqueueFastFileProcessing(
-                                tempFile = tempFile,
-                                snapshot = snapshot,
-                                digitalExtraZoom = digitalExtraZoom,
-                                capturedLocation = capturedLocation,
-                                onCaptureUnlocked = onCaptureUnlocked,
-                                onBackgroundQueueChanged = onBackgroundQueueChanged,
-                                onResult = onResult
-                            )
+                            // FIX v28: 300ms di respiro all'HAL Oppo ExtensionMode.NIGHT prima di avviare GPU/TFLite
+                            mainHandler.postDelayed({
+                                enqueueFastFileProcessing(
+                                    tempFile = tempFile,
+                                    snapshot = snapshot,
+                                    digitalExtraZoom = digitalExtraZoom,
+                                    capturedLocation = capturedLocation,
+                                    onCaptureUnlocked = onCaptureUnlocked,
+                                    onBackgroundQueueChanged = onBackgroundQueueChanged,
+                                    onResult = onResult
+                                )
+                            }, 300L)
                         }
 
                         override fun onError(exception: ImageCaptureException) {

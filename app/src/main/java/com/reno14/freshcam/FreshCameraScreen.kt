@@ -305,25 +305,8 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
         engine.applyFlashLive(state.flashMode)
     }
 
-    LaunchedEffect(state.lensZoomRatio, state.displayZoom, state.activeHardwareExtension, state.shootingMode, state.hwTeleBoostEnabled) {
-        val expectsLogicalTeleExt = state.forceLogicalHwExtensions &&
-            state.captureFormat == CaptureFormat.NORMAL &&
-            state.activeLens != LensType.FRONT &&
-            state.flashMode != FlashMode.ON &&
-            state.flashMode != FlashMode.TORCH &&
-            (state.shootingMode == ShootingMode.TELE_HW ||
-                (state.shootingMode == ShootingMode.PHOTO && state.hwTeleBoostEnabled && state.displayZoom >= 3.45f))
-
-        // FIX v27 ZOOM: evita di inviare lensZoomRatio=1.0x mentre stiamo per fare rebind su Tele HW+ logico a 3.5x/7x!
-        if (expectsLogicalTeleExt && state.activeHardwareExtension == null) {
-            return@LaunchedEffect
-        }
-        val targetZoom = if (state.activeHardwareExtension != null && state.forceLogicalHwExtensions) {
-            state.displayZoom
-        } else {
-            state.lensZoomRatio
-        }
-        engine.setZoom(targetZoom)
+    LaunchedEffect(state.displayZoom, state.activeLens, state.activeHardwareExtension) {
+        engine.setDisplayZoom(state.displayZoom, state.activeLens)
     }
 
     val latestState by rememberUpdatedState(state)
@@ -785,6 +768,8 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                                         activeLens = resolvedLens,
                                         lensZoomRatio = resolvedRatio
                                     )
+                                    // Forza l'allineamento zoom anche se il preset era già evidenziato
+                                    engine.setDisplayZoom(targetDisplayZoom, resolvedLens)
                                 }
                                 .padding(horizontal = 9.dp, vertical = 5.dp)
                         ) {

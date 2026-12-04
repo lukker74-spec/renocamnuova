@@ -236,13 +236,7 @@ object GlPhotoEnhancer {
 
                 float sDelta = -uContrastCurve * sin(6.2831853 * yClean);
                 float totalDelta = hdrShadow + hdrHi + sDelta + (medDetail * uClarityGain * clarityGuard) + fineDetail;
-                // FIX v26: preserva la crominanza scalando proporzionalmente R/G/B invece di sommare un offset piatto
-                // (evita ombre ingrigite e colori lavati in AI Media/Alta)
-                float newY = clamp(yClean + totalDelta, 0.0, 1.0);
-                float lumaRatio = yClean > 0.008 ? clamp(newY / yClean, 0.50, 2.15) : 1.0;
-                vec3 chromaPreserved = col * lumaRatio;
-                vec3 additiveCol = col + vec3(totalDelta);
-                col = clamp(mix(additiveCol, chromaPreserved, 0.72), 0.0, 1.0);
+                col = clamp(col + vec3(totalDelta), 0.0, 1.0);
 
                 // 5. Vibrance intelligente (protegge incarnati e colori gia saturi)
                 float maxCh = max(col.r, max(col.g, col.b));
@@ -458,7 +452,7 @@ object GlPhotoEnhancer {
                     EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                     if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
                     if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
-                    EGL14.eglTerminate(display)
+                    // FIX v28: NON chiamare eglTerminate su EGL_DEFAULT_DISPLAY (è condiviso con PreviewView e CameraExtensionSession Oppo!)
                 }
             } catch (_: Throwable) {
             }
