@@ -612,7 +612,7 @@ class FreshCameraEngine(
             } catch (_: Throwable) {
             }
 
-            val desiredZoomNow = if (activeExtLabel != null && useLogicalForExt) {
+            val desiredZoomNow = if (boundExtMode != null && useLogicalForExt) {
                 state.displayZoom
             } else if (state.activeLens == LensType.MAIN_50MP && state.displayZoom <= 1.05f) {
                 1.0f
@@ -621,8 +621,16 @@ class FreshCameraEngine(
             }
             pendingZoomAfterBind = desiredZoomNow
 
-            // Osserva zoomState così appena l'estensione logica Oppo pubblica i limiti reali applica esattamente 3.5x!
+            // FIX v27 ZOOM: osserva zoomState e riapplica lo zoom finché la sessione Oppo non conferma il valore
             val boundRef = bound
+            fun applyClampedZoom(target: Float) {
+                if (boundRef !== camera) return
+                val zsNow = boundRef.cameraInfo.zoomState.value ?: return
+                currentMaxHwZoomRatio = zsNow.maxZoomRatio
+                val clamped = target.coerceIn(zsNow.minZoomRatio, zsNow.maxZoomRatio)
+                boundRef.cameraControl.setZoomRatio(clamped)
+            }
+
             boundRef.cameraInfo.zoomState.observe(lifecycleOwner) { zs ->
                 if (zs == null || boundRef !== camera) return@observe
                 currentMaxHwZoomRatio = zs.maxZoomRatio
@@ -630,14 +638,29 @@ class FreshCameraEngine(
                 val pending = pendingZoomAfterBind
                 if (pending != null) {
                     val clamped = pending.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
-                    boundRef.cameraControl.setZoomRatio(clamped)
-                    if (zs.maxZoomRatio > 1.05f || pending <= 1.05f) {
+                    if (abs(zs.zoomRatio - clamped) > 0.08f) {
+                        boundRef.cameraControl.setZoomRatio(clamped)
+                    } else if (zs.maxZoomRatio > 1.05f || pending <= 1.05f) {
                         pendingZoomAfterBind = null
                     }
                 }
             }
 
             isBinding.set(false)
+
+            // FIX v27 ZOOM: su Oppo ColorOS la CameraExtensionSession scarta il primo setZoomRatio
+            // inviato nei primi ~150ms. Riapplichiamo lo zoom a 220ms e 520ms se non è ancora allineato.
+            mainHandler.postDelayed({
+                val p = pendingZoomAfterBind ?: desiredZoomNow
+                if (boundRef === camera) applyClampedZoom(p)
+            }, 220L)
+            mainHandler.postDelayed({
+                val p = pendingZoomAfterBind
+                if (p != null && boundRef === camera) {
+                    applyClampedZoom(p)
+                    pendingZoomAfterBind = null
+                }
+            }, 520L)
         } catch (e: Exception) {
             isBinding.set(false)
             currentBindSignature = null
@@ -692,15 +715,33 @@ class FreshCameraEngine(
     }
 
     fun setZoom(ratio: Float) {
-        val cam = camera ?: return
+        if (isBinding.get()) {
+            pendingZoomAfterBind = ratio
+            return
+        }
+        val cam = camera ?: run {
+            pendingZoomAfterBind = ratio
+            return
+        }
         val zs = cam.cameraInfo.zoomState.value
         if (zs == null) {
             pendingZoomAfterBind = ratio
             return
         }
         currentMaxHwZoomRatio = zs.maxZoomRatio
-        pendingZoomAfterBind = null
-        cam.cameraControl.setZoomRatio(ratio.coerceIn(zs.minZoomRatio, zs.maxZoomRatio))
+        val clamped = ratio.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
+        pendingZoomAfterBind = clamped
+        cam.cameraControl.setZoomRatio(clamped)
+        // Verifica di sicurezza per sessioni Extension Oppo che ignorano un singolo comando rapido
+        mainHandler.postDelayed({
+            if (camera === cam && !isBinding.get()) {
+                val cur = cam.cameraInfo.zoomState.value
+                val wanted = pendingZoomAfterBind
+                if (cur != null && wanted != null && abs(cur.zoomRatio - wanted.coerceIn(cur.minZoomRatio, cur.maxZoomRatio)) > 0.10f) {
+                    cam.cameraControl.setZoomRatio(wanted.coerceIn(cur.minZoomRatio, cur.maxZoomRatio))
+                }
+            }
+        }, 180L)
     }
 
     fun applyFocusPoint(x: Float, y: Float, w: Float, h: Float, keepLocked: Boolean) {
@@ -870,20 +911,27 @@ class FreshCameraEngine(
         onStatus("Scatto $extLabel (tieni fermo)...")
 
         val completed = AtomicBoolean(false)
+        val watchdogFired = AtomicBoolean(false)
         val watchdog = Runnable {
             if (completed.compareAndSet(false, true)) {
-                Log.w("Reno14FreshCam", "Watchdog: timeout HAL su $extLabel, ripristino sessione...")
+                watchdogFired.set(true)
+                Log.w("Reno14FreshCam", "Watchdog 18s: timeout HAL su $extLabel, sblocco scatto...")
                 onCaptureUnlocked()
-                onResult(null, "Timeout $extLabel: ripristino fotocamera...")
-                rebindLastPreview(forceRebind = true)
+                onResult(null, "HAL $extLabel lento: attesa sbloccata (riprova o usa AI Locale)")
+                // Riaggancia solo se non ci sono job pesanti in corso
+                mainHandler.postDelayed({
+                    if (!isBinding.get()) rebindLastPreview(forceRebind = true)
+                }, 400L)
             }
         }
-        mainHandler.postDelayed(watchdog, 9500L)
+        // FIX v27: 18 secondi per dare tempo ad Oppo ExtensionMode.NIGHT anche quando AI/TFLite lavora in background
+        mainHandler.postDelayed(watchdog, 18000L)
 
         fun finishUnlockWithCooldown() {
+            val cooldownMs = if (snapshot.aiPreset.isTfliteSr) 750L else 500L
             mainHandler.postDelayed({
                 onCaptureUnlocked()
-            }, 350L)
+            }, cooldownMs)
         }
 
         if (!needsPostProcess) {
@@ -953,11 +1001,25 @@ class FreshCameraEngine(
                     directSaveExecutor,
                     object : ImageCapture.OnImageSavedCallback {
                         override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                            if (!completed.compareAndSet(false, true)) {
-                                try { tempFile.delete() } catch (_: Throwable) {}
+                            val wasFirst = completed.compareAndSet(false, true)
+                            mainHandler.removeCallbacks(watchdog)
+                            if (!wasFirst) {
+                                // FIX v27: se lo scatto è arrivato in ritardo dopo il watchdog ma il file è valido, NON buttarlo via!
+                                if (watchdogFired.get() && tempFile.exists() && tempFile.length() > 4096L) {
+                                    enqueueFastFileProcessing(
+                                        tempFile = tempFile,
+                                        snapshot = snapshot,
+                                        digitalExtraZoom = digitalExtraZoom,
+                                        capturedLocation = capturedLocation,
+                                        onCaptureUnlocked = onCaptureUnlocked,
+                                        onBackgroundQueueChanged = onBackgroundQueueChanged,
+                                        onResult = onResult
+                                    )
+                                } else {
+                                    try { tempFile.delete() } catch (_: Throwable) {}
+                                }
                                 return
                             }
-                            mainHandler.removeCallbacks(watchdog)
 
                             ContextCompat.getMainExecutor(context).execute {
                                 if (snapshot.backgroundProcessingEnabled) {

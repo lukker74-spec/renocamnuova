@@ -272,7 +272,8 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
         state.shutterSpeedDenom,
         state.focusMode,
         state.manualFocusDistance,
-        state.shootingMode
+        state.shootingMode,
+        state.flashMode
     ) {
         val pv = previewView ?: return@LaunchedEffect
         delay(90)
@@ -304,7 +305,19 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
         engine.applyFlashLive(state.flashMode)
     }
 
-    LaunchedEffect(state.lensZoomRatio, state.displayZoom, state.activeHardwareExtension) {
+    LaunchedEffect(state.lensZoomRatio, state.displayZoom, state.activeHardwareExtension, state.shootingMode, state.hwTeleBoostEnabled) {
+        val expectsLogicalTeleExt = state.forceLogicalHwExtensions &&
+            state.captureFormat == CaptureFormat.NORMAL &&
+            state.activeLens != LensType.FRONT &&
+            state.flashMode != FlashMode.ON &&
+            state.flashMode != FlashMode.TORCH &&
+            (state.shootingMode == ShootingMode.TELE_HW ||
+                (state.shootingMode == ShootingMode.PHOTO && state.hwTeleBoostEnabled && state.displayZoom >= 3.45f))
+
+        // FIX v27 ZOOM: evita di inviare lensZoomRatio=1.0x mentre stiamo per fare rebind su Tele HW+ logico a 3.5x/7x!
+        if (expectsLogicalTeleExt && state.activeHardwareExtension == null) {
+            return@LaunchedEffect
+        }
         val targetZoom = if (state.activeHardwareExtension != null && state.forceLogicalHwExtensions) {
             state.displayZoom
         } else {

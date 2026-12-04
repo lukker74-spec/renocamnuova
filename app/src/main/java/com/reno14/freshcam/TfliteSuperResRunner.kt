@@ -385,9 +385,11 @@ class TfliteSuperResRunner(
                 }
             }
 
-            // Fusione adattiva con l'originale full-res
+            // FIX v27: fusione intelligente che preserva i colori nativi (crominanza) a 1x-4.9x
+            // trasferendo soprattutto la luminanza/dettaglio della rete neurale, e aumenta il peso su zoom spinto
             val alpha = computeAdaptiveStrength(displayZoom)
-            val invAlpha = 1.0f - alpha
+            val chromaMix = if (displayZoom < 5.0f) alpha * 0.25f else alpha * 0.70f
+            val invChroma = 1.0f - chromaMix
             val outBmp = source.copy(Bitmap.Config.ARGB_8888, true)
             val basePx = IntArray(srcW * srcH)
             val srPx = IntArray(srcW * srcH)
@@ -398,10 +400,23 @@ class TfliteSuperResRunner(
             for (i in basePx.indices) {
                 val bp = basePx[i]
                 val sp = srPx[i]
-                val r = safeByte(((bp ushr 16) and 0xFF) * invAlpha + ((sp ushr 16) and 0xFF) * alpha)
-                val g = safeByte(((bp ushr 8) and 0xFF) * invAlpha + ((sp ushr 8) and 0xFF) * alpha)
-                val b = safeByte((bp and 0xFF) * invAlpha + (sp and 0xFF) * alpha)
-                basePx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                val br = (bp ushr 16) and 0xFF
+                val bg = (bp ushr 8) and 0xFF
+                val bb = bp and 0xFF
+
+                val sr = (sp ushr 16) and 0xFF
+                val sg = (sp ushr 8) and 0xFF
+                val sb = sp and 0xFF
+
+                val yBase = 0.299f * br + 0.587f * bg + 0.114f * bb
+                val ySr = 0.299f * sr + 0.587f * sg + 0.114f * sb
+                val yDelta = (ySr - yBase) * alpha
+
+                val mr = br * invChroma + sr * chromaMix + yDelta * (1.0f - chromaMix)
+                val mg = bg * invChroma + sg * chromaMix + yDelta * (1.0f - chromaMix)
+                val mb = bb * invChroma + sb * chromaMix + yDelta * (1.0f - chromaMix)
+
+                basePx[i] = (0xFF shl 24) or (safeByte(mr) shl 16) or (safeByte(mg) shl 8) or safeByte(mb)
             }
             outBmp.setPixels(basePx, 0, srcW, 0, 0, srcW, srcH)
 

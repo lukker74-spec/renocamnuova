@@ -12,8 +12,8 @@ android {
         applicationId = "com.reno14.freshcam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 32
-        versionName = "26.0.0-pro-tflite"
+        versionCode = 33
+        versionName = "27.0.0-zoom-tele-fix"
     }
 
     buildTypes {
