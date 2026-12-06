@@ -630,7 +630,7 @@ class FreshCameraEngine(
             activeExtensionModeId = boundExtMode
             val hasPhysicalTeleId = discoveredLenses.any { it.lensType == LensType.TELE_50MP }
             isUsingPhysicalTeleCamera = (!useLogicalBack && boundExtMode == null && state.activeLens == LensType.TELE_50MP && hasPhysicalTeleId)
-            currentBindSignature = newSig.copy(extMode = boundExtMode, useLogical = (boundExtMode != null && useLogicalForExt))
+            currentBindSignature = newSig.copy(extMode = boundExtMode, useLogical = useLogicalBack)
             onExtensionUpdate(activeExtLabel, report)
 
             if (boundExtMode == null) {
@@ -653,7 +653,7 @@ class FreshCameraEngine(
             // Su camera logica (o fallback DEFAULT_BACK_CAMERA) applica sempre displayZoom diretto (3.5x, 7x, ecc.).
             val desiredZoomNow = when {
                 isUsingPhysicalTeleCamera -> (state.displayZoom / 3.5f).coerceIn(1.0f, 120.0f / 3.5f)
-                state.activeLens == LensType.ULTRAWIDE && boundExtMode == null && discoveredLenses.any { it.lensType == LensType.ULTRAWIDE } -> 1.0f
+                !useLogicalBack && state.activeLens == LensType.ULTRAWIDE && boundExtMode == null && discoveredLenses.any { it.lensType == LensType.ULTRAWIDE } -> 1.0f
                 state.activeLens == LensType.FRONT -> state.displayZoom.coerceIn(1.0f, 2.0f)
                 else -> state.displayZoom.coerceAtLeast(0.6f)
             }
@@ -669,6 +669,7 @@ class FreshCameraEngine(
                 boundRef.cameraControl.setZoomRatio(clamped)
             }
 
+            applyClampedZoom(desiredZoomNow)
             boundRef.cameraInfo.zoomState.observe(lifecycleOwner) { zs ->
                 if (zs == null || boundRef !== camera) return@observe
                 currentMaxHwZoomRatio = zs.maxZoomRatio
@@ -765,7 +766,7 @@ class FreshCameraEngine(
         // FIX v29 ZOOM: se stiamo per cambiare lente fisica o entrare in Tele HW+ logico,
         // NON inviare uno zoom 1.0f sbagliato sulla vecchia sessione prima del rebind!
         val currentSig = currentBindSignature
-        val isLogicalSession = (activeExtensionModeId != null && currentSig?.useLogical == true)
+        val isLogicalSession = (currentSig?.useLogical == true)
         if (!isLogicalSession && currentSig?.physicalLens != null && currentSig.physicalLens != activeLens) {
             cancelZoomRetries()
             return
@@ -958,7 +959,7 @@ class FreshCameraEngine(
         val capturedLocation = if (snapshot.locationTagEnabled) getLastKnownLocation() else null
         val extLabel = snapshot.activeHardwareExtension ?: "HW Tele+"
 
-        val requestedRatio = if (snapshot.forceLogicalHwExtensions) snapshot.displayZoom else snapshot.lensZoomRatio
+        val requestedRatio = if (currentBindSignature?.useLogical == true || snapshot.forceLogicalHwExtensions) snapshot.displayZoom else snapshot.lensZoomRatio
         val digitalExtraZoom = if (requestedRatio > currentMaxHwZoomRatio && snapshot.displayZoom >= 3.45f) {
             (requestedRatio / currentMaxHwZoomRatio).coerceIn(1.0f, 4.0f)
         } else {
@@ -1359,7 +1360,7 @@ class FreshCameraEngine(
 
         val capturedLocation = if (snapshot.locationTagEnabled) getLastKnownLocation() else null
 
-        val requestedRatio = snapshot.lensZoomRatio
+        val requestedRatio = if (currentBindSignature?.useLogical == true) snapshot.displayZoom else snapshot.lensZoomRatio
         val digitalExtraZoom = if (requestedRatio > currentMaxHwZoomRatio && snapshot.displayZoom >= 3.45f) {
             (requestedRatio / currentMaxHwZoomRatio).coerceIn(1.0f, 4.0f)
         } else {
