@@ -407,7 +407,7 @@ object GlPhotoEnhancer {
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progMain, "uMedTex"), 2)
 
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progMain, "uRotMode"), rotMode)
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uInvZoom"), 1f / params.zoomFactor.coerceIn(1f, 4f))
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uInvZoom"), 1f / params.zoomFactor.coerceIn(1f, 6f))
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progMain, "uTexel"), 1f / srcW, 1f / srcH)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uApplyAi"), if (params.applyAi) 1f else 0f)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(progMain, "uShadowLift"), params.shadowLift)

@@ -80,6 +80,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -282,7 +284,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
             previewView = pv,
             state = state,
             onZoomBounds = { _, maxZ ->
-                state = state.copy(maxLensZoomRatio = maxZ.coerceAtLeast(10.0f))
+                state = state.copy(maxLensZoomRatio = maxZ.coerceAtLeast(1.0f))
             },
             onExtensionUpdate = { activeExt, report ->
                 state = state.copy(
@@ -345,15 +347,41 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                     }
                 }
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    PreviewView(ctx).apply {
-                        scaleType = PreviewView.ScaleType.FIT_CENTER
-                        previewView = this
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
+            // FIX v33 ZOOM LIVE: oltre lo zoom hardware massimo (es. 20x su ID0), applica lo stesso
+            // ingrandimento digitale 1:1 in anteprima così 20x / 60x / 120x mostrano esattamente ciò che salvi!
+            val isLogicalPreview = state.activeLens != LensType.FRONT && state.captureFormat == CaptureFormat.NORMAL
+            val requestedPreviewRatio = if (isLogicalPreview) state.displayZoom else state.lensZoomRatio
+            val previewExtraScale = if (
+                state.activeLens != LensType.FRONT &&
+                requestedPreviewRatio > state.maxLensZoomRatio &&
+                state.displayZoom >= 3.45f
+            ) {
+                (requestedPreviewRatio / state.maxLensZoomRatio).coerceIn(1.0f, 6.0f)
+            } else {
+                1.0f
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        PreviewView(ctx).apply {
+                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                            scaleType = PreviewView.ScaleType.FIT_CENTER
+                            previewView = this
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = previewExtraScale,
+                            scaleY = previewExtraScale
+                        )
+                )
+            }
 
             Canvas(modifier = Modifier.fillMaxSize()) {
                 if (state.gridEnabled) {
@@ -1175,7 +1203,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("Impostazioni Foto, MTK HW & LiteRT GPU (v32)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Impostazioni Foto, MTK HW & LiteRT GPU (v34)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     val vendorReport = remember(engine) { engine.inspectVendorTags() }
                     Text("Vendor tags: $vendorReport", fontSize = 10.sp, color = Color(0xFFFFD54F))
                     Spacer(modifier = Modifier.height(4.dp))

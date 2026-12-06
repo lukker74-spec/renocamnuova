@@ -27,6 +27,8 @@
         android:label="Reno14 FreshCam"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libGLES_mali.so" android:required="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

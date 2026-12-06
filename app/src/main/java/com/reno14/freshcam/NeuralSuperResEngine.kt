@@ -65,29 +65,32 @@ class NeuralSuperResEngine(private val context: Context) {
             2 -> 0.25f
             else -> 0.36f
         }
-        val zoomClarityBonus = if (isHighZoom) 0.14f else if (isTeleLens) 0.06f else 0.0f
-        val clarityGain = when (level) {
-            1 -> 0.18f + zoomClarityBonus
-            2 -> 0.28f + zoomClarityBonus
-            else -> 0.38f + zoomClarityBonus
+        // FIX v33: Taratura AI bilanciata — bordi nitidi senza impastare i testi piccoli sugli zoom spinti
+        val zoomClarityBonus = if (isHighZoom) 0.09f else if (isTeleLens) 0.05f else 0.0f
+        val clarityGain = when {
+            aiPreset.isTfliteSr -> 0.14f + (zoomClarityBonus * 0.6f)
+            level == 1 -> 0.16f + zoomClarityBonus
+            level == 2 -> 0.24f + zoomClarityBonus
+            else -> 0.31f + zoomClarityBonus
         }
-        val zoomSharpBonus = if (isHighZoom) 0.20f else if (isTeleLens) 0.08f else 0.0f
-        val fineSharpGain = when (level) {
-            1 -> 0.30f + zoomSharpBonus
-            2 -> 0.46f + zoomSharpBonus
-            else -> 0.62f + zoomSharpBonus
+        val zoomSharpBonus = if (isHighZoom) 0.12f else if (isTeleLens) 0.06f else 0.0f
+        val fineSharpGain = when {
+            aiPreset.isTfliteSr -> 0.22f + (zoomSharpBonus * 0.5f)
+            level == 1 -> 0.26f + zoomSharpBonus
+            level == 2 -> 0.39f + zoomSharpBonus
+            else -> 0.48f + zoomSharpBonus
         }
         val vibrance = when (level) {
-            1 -> 0.12f
-            2 -> 0.20f
-            else -> 0.28f
+            1 -> 0.11f
+            2 -> 0.18f
+            else -> 0.24f
         }
         val contrastCurve = when (level) {
-            1 -> 0.045f
-            2 -> 0.072f
-            else -> 0.098f
+            1 -> 0.042f
+            2 -> 0.064f
+            else -> 0.078f
         }
-        val noiseGate = if (isHighZoom) 4.0f else if (isTeleLens) 3.4f else 3.0f
+        val noiseGate = if (isHighZoom) 4.4f else if (isTeleLens) 3.6f else 3.0f
 
         val cm = profile.toColorMatrix(strength = profileIntensity, brightnessOffset = brightnessBoost).values
 
@@ -100,7 +103,7 @@ class NeuralSuperResEngine(private val context: Context) {
             vibranceBoost = vibrance,
             contrastCurve = contrastCurve,
             noiseGate = noiseGate,
-            zoomFactor = digitalExtraZoom.coerceIn(1.0f, 4.0f),
+            zoomFactor = digitalExtraZoom.coerceIn(1.0f, 6.0f),
             rotationDegrees = rotationDegrees,
             colorMatrixValues = cm,
             postSavePolish = postSavePolish

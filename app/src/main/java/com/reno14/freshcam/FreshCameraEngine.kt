@@ -997,7 +997,7 @@ class FreshCameraEngine(
 
         val requestedRatio = if (currentBindSignature?.useLogical == true || snapshot.forceLogicalHwExtensions) snapshot.displayZoom else snapshot.lensZoomRatio
         val digitalExtraZoom = if (requestedRatio > currentMaxHwZoomRatio && snapshot.displayZoom >= 3.45f) {
-            (requestedRatio / currentMaxHwZoomRatio).coerceIn(1.0f, 4.0f)
+            (requestedRatio / currentMaxHwZoomRatio).coerceIn(1.0f, 6.0f)
         } else {
             1.0f
         }
@@ -1398,7 +1398,7 @@ class FreshCameraEngine(
 
         val requestedRatio = if (currentBindSignature?.useLogical == true) snapshot.displayZoom else snapshot.lensZoomRatio
         val digitalExtraZoom = if (requestedRatio > currentMaxHwZoomRatio && snapshot.displayZoom >= 3.45f) {
-            (requestedRatio / currentMaxHwZoomRatio).coerceIn(1.0f, 4.0f)
+            (requestedRatio / currentMaxHwZoomRatio).coerceIn(1.0f, 6.0f)
         } else {
             1.0f
         }

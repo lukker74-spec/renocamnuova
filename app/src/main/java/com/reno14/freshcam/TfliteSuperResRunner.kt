@@ -132,21 +132,24 @@ class TfliteSuperResRunner(
             var usingGpu = false
             var interpreter: Interpreter? = null
 
-            // 1) Tentativo primario: GPU Delegate FP16 (velocissimo su Real-ESRGAN x4v3 LiteRT)
+            // 1) Tentativo primario: GPU Delegate FP16 (prova anche direttamente su Mali MediaTek
+            //    dove CompatibilityList può risultare conservativa pur con OpenCL sbloccato)
             try {
                 val compatList = CompatibilityList()
-                if (compatList.isDelegateSupportedOnThisDevice) {
-                    val gpuOpts = compatList.bestOptionsForThisDevice
-                    val delegate = GpuDelegate(gpuOpts)
-                    val opts = Interpreter.Options().apply {
-                        addDelegate(delegate)
-                    }
-                    interpreter = Interpreter(mapped, opts)
-                    activeGpuDelegate = delegate
-                    usingGpu = true
-                    Log.i(TAG, "LiteRT GPU Delegate attivato per $modelAsset")
+                val delegate = if (compatList.isDelegateSupportedOnThisDevice) {
+                    GpuDelegate(compatList.bestOptionsForThisDevice)
+                } else {
+                    GpuDelegate()
                 }
+                val opts = Interpreter.Options().apply {
+                    addDelegate(delegate)
+                }
+                interpreter = Interpreter(mapped, opts)
+                activeGpuDelegate = delegate
+                usingGpu = true
+                Log.i(TAG, "LiteRT GPU Delegate attivato per $modelAsset")
             } catch (t: Throwable) {
+                lastError = "gpu:${t.javaClass.simpleName}"
                 Log.w(TAG, "GPU Delegate non disponibile, passo a CPU XNNPACK: ${t.message}")
                 try { activeGpuDelegate?.close() } catch (_: Throwable) {}
                 activeGpuDelegate = null
@@ -344,7 +347,7 @@ class TfliteSuperResRunner(
                     val bp = basePx[i]
                     val ySr = 0.299f * r + 0.587f * g + 0.114f * b
                     val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
-                    lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
+                    lumaDelta[i] = (ySr - yBase).coerceIn(-28f, 28f)
                 }
             } else {
                 var oIdx = 0
@@ -355,7 +358,7 @@ class TfliteSuperResRunner(
                     val bp = basePx[i]
                     val ySr = 0.299f * r + 0.587f * g + 0.114f * b
                     val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
-                    lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
+                    lumaDelta[i] = (ySr - yBase).coerceIn(-28f, 28f)
                 }
             }
         } else {
@@ -370,7 +373,7 @@ class TfliteSuperResRunner(
                     val bp = basePx[i]
                     val ySr = 0.299f * r + 0.587f * g + 0.114f * b
                     val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
-                    lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
+                    lumaDelta[i] = (ySr - yBase).coerceIn(-28f, 28f)
                 }
             } else {
                 var oIdx = 0
@@ -381,7 +384,7 @@ class TfliteSuperResRunner(
                     val bp = basePx[i]
                     val ySr = 0.299f * r + 0.587f * g + 0.114f * b
                     val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
-                    lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
+                    lumaDelta[i] = (ySr - yBase).coerceIn(-28f, 28f)
                 }
             }
         }
@@ -390,10 +393,10 @@ class TfliteSuperResRunner(
 
     fun computeAdaptiveGain(displayZoom: Float): Float {
         return when {
-            displayZoom < 2.0f -> 0.45f
-            displayZoom < 5.0f -> 0.70f
-            displayZoom < 10.0f -> 0.95f
-            else -> 1.20f
+            displayZoom < 2.0f -> 0.42f
+            displayZoom < 5.0f -> 0.65f
+            displayZoom < 10.0f -> 0.82f
+            else -> 0.92f
         }
     }
 
@@ -403,7 +406,7 @@ class TfliteSuperResRunner(
             val srcW = source.width.coerceAtLeast(1)
             val srcH = source.height.coerceAtLeast(1)
 
-            val maxMapSide = if (displayZoom >= 5.0f) 1152 else 960
+            val maxMapSide = if (displayZoom >= 5.0f) 1280 else 960
             val scaleDown = max(srcW, srcH).toFloat() / maxMapSide.toFloat()
             val mapW = if (scaleDown > 1f) (srcW / scaleDown).roundToInt().coerceAtLeast(256) else srcW
             val mapH = if (scaleDown > 1f) (srcH / scaleDown).roundToInt().coerceAtLeast(256) else srcH
