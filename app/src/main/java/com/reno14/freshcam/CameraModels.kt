@@ -168,7 +168,7 @@ data class FreshCamState(
     val activeLens: LensType = LensType.MAIN_50MP,
     val detectedLenses: List<PhysicalLensInfo> = emptyList(),
     // v24: Usa ExtensionMode.NIGHT di Oppo sulla camera logica per potenziare il Teleobiettivo (>= 3.5x) anche in Foto
-    val hwTeleBoostEnabled: Boolean = true,
+    val hwTeleBoostEnabled: Boolean = false,
     val forceLogicalHwExtensions: Boolean = true,
     val activeHardwareExtension: String? = null,
     val hwExtensionsReport: String = "Scansione estensioni HW...",

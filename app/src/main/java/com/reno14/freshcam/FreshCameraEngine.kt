@@ -94,6 +94,7 @@ class FreshCameraEngine(
 
     private var currentBindSignature: BindSignature? = null
     private var activeExtensionModeId: Int? = null
+    private var isUsingPhysicalTeleCamera: Boolean = false
     private var pendingZoomAfterBind: Float? = null
     private var zoomRetryRunnables: MutableList<Runnable> = mutableListOf()
     private val isBinding = AtomicBoolean(false)
@@ -243,6 +244,37 @@ class FreshCameraEngine(
         return "$mainRep | $teleRep"
     }
 
+    fun inspectVendorTags(): String {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val interesting = listOf("oppo", "oplus", "hdr", "mfnr", "night", "tele", "sat", "super", "mtk", "ais", "zsl")
+        val found = LinkedHashSet<String>()
+        try {
+            val idsToScan = listOfNotNull(
+                "0",
+                cameraIdForLens(LensType.TELE_50MP)
+            ).distinct()
+            for (id in idsToScan) {
+                val chars = try { manager.getCameraCharacteristics(id) } catch (_: Throwable) { continue }
+                val reqKeys = try { chars.availableCaptureRequestKeys } catch (_: Throwable) { emptyList() }
+                for (k in reqKeys) {
+                    val name = k.name ?: continue
+                    if (name.startsWith("android.")) continue
+                    val low = name.lowercase(Locale.US)
+                    if (interesting.any { low.contains(it) }) {
+                        found.add("ID$id:$name")
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return if (found.isEmpty()) {
+            "Nessun vendor tag non-Android esposto su ID0/ID4"
+        } else {
+            val preview = found.take(8).joinToString(" · ")
+            "Trovati ${found.size}: $preview"
+        }
+    }
+
     private fun cameraIdForLens(lensType: LensType): String? {
         if (discoveredLenses.isEmpty()) discoverLenses()
         return discoveredLenses.firstOrNull { it.lensType == lensType }?.cameraId
@@ -322,14 +354,11 @@ class FreshCameraEngine(
         // evitando ExtensionMode.NIGHT che su ColorOS/Oppo forza FLASH_MODE_OFF silenziosamente.
         if (state.flashMode == FlashMode.ON || state.flashMode == FlashMode.TORCH) return null
 
-        val wantTeleHwBoost = state.shootingMode == ShootingMode.TELE_HW ||
-            (state.shootingMode == ShootingMode.PHOTO && state.hwTeleBoostEnabled && state.displayZoom >= 3.45f)
-
+        // FIX v31: ExtensionMode.NIGHT isolata ESCLUSIVAMENTE nella modalità dedicata TELE_HW su ID0.
+        // In modalità FOTO normale non aggancia mai estensioni durante lo zoom (zero blocchi HAL!).
         val candidates: List<Pair<Int, String>> = when {
-            wantTeleHwBoost -> listOf(
-                ExtensionMode.NIGHT to "HW Tele+",
-                ExtensionMode.HDR to "HW HDR",
-                ExtensionMode.AUTO to "HW Auto"
+            state.shootingMode == ShootingMode.TELE_HW -> listOf(
+                ExtensionMode.NIGHT to "HW Notte (ID0)"
             )
             state.shootingMode == ShootingMode.PORTRAIT -> listOf(
                 ExtensionMode.BOKEH to "HW Bokeh",
@@ -421,23 +450,21 @@ class FreshCameraEngine(
     ) {
         try {
             val physicalSelector = selectorForLens(state.activeLens)
-            val useLogicalForExt = state.activeLens != LensType.FRONT && state.forceLogicalHwExtensions
-            val extCandidateSelector = if (useLogicalForExt) {
-                CameraSelector.DEFAULT_BACK_CAMERA
-            } else {
-                physicalSelector
-            }
+            // FIX v31 ZOOM: usa SEMPRE la camera logica ID0 (DEFAULT_BACK_CAMERA) in modalità normale
+            // (Foto, Video, Ritratto, Tele HW+) per avere zoom continuo 0.6x..120x senza salti tra ID0 e ID4.
+            // Usa la lente fisica diretta (es. Tele ID4) solo in formato PRO o RAW manuale.
+            val useLogicalBack = state.activeLens != LensType.FRONT && state.captureFormat == CaptureFormat.NORMAL
+            val useLogicalForExt = useLogicalBack
+            val activeBackSelector = if (useLogicalBack) CameraSelector.DEFAULT_BACK_CAMERA else physicalSelector
+            val extCandidateSelector = activeBackSelector
 
             val report = if (extMgr != null) buildDeepExtensionsReport(extMgr) else "Estensioni HW non rilevate"
             val desiredExt = if (extMgr != null) pickDesiredExtensionMode(state, extMgr, extCandidateSelector) else null
 
-            // FIX v24 ANTI-BLOCCO: Calcola la firma reale della sessione.
-            // Se siamo già agganciati a HW Tele+ sulla camera logica, cambiare zoom (es. 3.5x <-> 7x)
-            // NON smonta e non ricrea mai la CameraExtensionSession Oppo (che causava il blocco HAL)!
             val newSig = BindSignature(
                 extMode = desiredExt?.first,
-                useLogical = (desiredExt != null && useLogicalForExt),
-                physicalLens = if (desiredExt != null && useLogicalForExt) null else state.activeLens,
+                useLogical = useLogicalBack,
+                physicalLens = if (useLogicalBack) null else state.activeLens,
                 shootingMode = state.shootingMode,
                 captureFormat = state.captureFormat,
                 videoResolution = state.videoResolution,
@@ -450,8 +477,8 @@ class FreshCameraEngine(
             )
 
             if (!forceRebind && camera != null && currentBindSignature == newSig) {
-                val targetZoom = if (activeExtensionModeId != null && useLogicalForExt) {
-                    state.displayZoom
+                val targetZoom = if (useLogicalBack) {
+                    state.displayZoom.coerceAtLeast(0.6f)
                 } else {
                     state.lensZoomRatio
                 }
@@ -593,14 +620,16 @@ class FreshCameraEngine(
 
                 provider.unbindAll()
                 bound = if (state.shootingMode == ShootingMode.VIDEO) {
-                    provider.bindToLifecycle(lifecycleOwner, physicalSelector, preview, videoCapture)
+                    provider.bindToLifecycle(lifecycleOwner, activeBackSelector, preview, videoCapture)
                 } else {
-                    provider.bindToLifecycle(lifecycleOwner, physicalSelector, preview, imageCapture)
+                    provider.bindToLifecycle(lifecycleOwner, activeBackSelector, preview, imageCapture)
                 }
             }
 
             camera = bound
             activeExtensionModeId = boundExtMode
+            val hasPhysicalTeleId = discoveredLenses.any { it.lensType == LensType.TELE_50MP }
+            isUsingPhysicalTeleCamera = (!useLogicalBack && boundExtMode == null && state.activeLens == LensType.TELE_50MP && hasPhysicalTeleId)
             currentBindSignature = newSig.copy(extMode = boundExtMode, useLogical = (boundExtMode != null && useLogicalForExt))
             onExtensionUpdate(activeExtLabel, report)
 
@@ -620,12 +649,13 @@ class FreshCameraEngine(
             } catch (_: Throwable) {
             }
 
-            val desiredZoomNow = if (boundExtMode != null && useLogicalForExt) {
-                state.displayZoom
-            } else if (state.activeLens == LensType.MAIN_50MP && state.displayZoom <= 1.05f) {
-                1.0f
-            } else {
-                state.lensZoomRatio
+            // FIX v30 ZOOM: divide per 3.5x SOLO se siamo davvero agganciati all'ID fisico del teleobiettivo.
+            // Su camera logica (o fallback DEFAULT_BACK_CAMERA) applica sempre displayZoom diretto (3.5x, 7x, ecc.).
+            val desiredZoomNow = when {
+                isUsingPhysicalTeleCamera -> (state.displayZoom / 3.5f).coerceIn(1.0f, 120.0f / 3.5f)
+                state.activeLens == LensType.ULTRAWIDE && boundExtMode == null && discoveredLenses.any { it.lensType == LensType.ULTRAWIDE } -> 1.0f
+                state.activeLens == LensType.FRONT -> state.displayZoom.coerceIn(1.0f, 2.0f)
+                else -> state.displayZoom.coerceAtLeast(0.6f)
             }
             pendingZoomAfterBind = desiredZoomNow
 
@@ -742,11 +772,10 @@ class FreshCameraEngine(
         }
 
         val targetHwRatio = when {
-            isLogicalSession -> displayZoom.coerceAtLeast(0.6f)
-            activeLens == LensType.TELE_50MP -> (displayZoom / 3.5f).coerceIn(1.0f, 120.0f / 3.5f)
-            activeLens == LensType.ULTRAWIDE -> 1.0f
+            isUsingPhysicalTeleCamera -> (displayZoom / 3.5f).coerceIn(1.0f, 120.0f / 3.5f)
+            activeLens == LensType.ULTRAWIDE && !isLogicalSession && discoveredLenses.any { it.lensType == LensType.ULTRAWIDE } -> 1.0f
             activeLens == LensType.FRONT -> displayZoom.coerceIn(1.0f, 2.0f)
-            else -> displayZoom.coerceIn(1.0f, 3.45f)
+            else -> displayZoom.coerceAtLeast(0.6f)
         }
         setZoom(targetHwRatio)
     }

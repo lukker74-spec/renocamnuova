@@ -151,7 +151,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                 jpegQuality = prefs.getInt("jpeg_quality", 97).coerceIn(85, 100),
                 gridEnabled = prefs.getBoolean("grid_enabled", true),
                 stabilizationEnabled = prefs.getBoolean("stab_enabled", true),
-                hwTeleBoostEnabled = prefs.getBoolean("hw_tele_boost", true),
+                hwTeleBoostEnabled = prefs.getBoolean("hw_tele_boost", false),
                 postSavePolishEnabled = prefs.getBoolean("post_polish", false),
                 videoResolution = savedVideo
             )
@@ -1174,7 +1174,9 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("Impostazioni Foto & HW Tele+ (v24)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Impostazioni Foto & RAW Multi-Frame (v31)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    val vendorReport = remember(engine) { engine.inspectVendorTags() }
+                    Text("Vendor tags: $vendorReport", fontSize = 10.sp, color = Color(0xFFFFD54F))
                     Spacer(modifier = Modifier.height(4.dp))
                     Text("Estensioni HW: ${state.hwExtensionsReport}", fontSize = 11.sp, color = Color(0xFF81C784))
                     Text("Sensori: ${state.sensorCapabilitiesReport}", fontSize = 11.sp, color = Color(0xFF4FC3F7))

@@ -12,8 +12,8 @@ android {
         applicationId = "com.reno14.freshcam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 35
-        versionName = "29.0.0-telehw-mediastore-fix"
+        versionCode = 37
+        versionName = "31.0.0-logical-zoom-raw"
     }
 
     buildTypes {
