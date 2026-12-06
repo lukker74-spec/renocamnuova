@@ -82,7 +82,8 @@ class FreshCameraEngine(
         val manualFocusDistance: Float,
         val isoValue: Int,
         val shutterSpeedDenom: Int,
-        val jpegQuality: Int
+        val jpegQuality: Int,
+        val mtkVendorHdrMfnrEnabled: Boolean
     )
 
     private var cameraProvider: ProcessCameraProvider? = null
@@ -272,6 +273,35 @@ class FreshCameraEngine(
         } else {
             val preview = found.take(8).joinToString(" · ")
             "Trovati ${found.size}: $preview"
+        }
+    }
+
+    @SuppressLint("UnsafeOptInUsageError")
+    private fun injectMtkVendorTags(cExt: Camera2Interop.Extender<ImageCapture>, cameraId: String) {
+        try {
+            val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val chars = manager.getCameraCharacteristics(cameraId)
+            val available = chars.availableCaptureRequestKeys.mapNotNull { it.name }.toSet()
+
+            fun setIntTagIfAvailable(tagName: String, value: Int) {
+                if (!available.contains(tagName)) return
+                try {
+                    @Suppress("UNCHECKED_CAST")
+                    val key = CaptureRequest.Key(tagName, Int::class.javaObjectType)
+                    cExt.setCaptureRequestOption(key, value)
+                } catch (t: Throwable) {
+                    Log.w("Reno14FreshCam", "MTK tag $tagName (Int) ignorato: ${t.message}")
+                }
+            }
+
+            // com.mediatek.hdrfeature.hdrMode: 1 = ON / 2 = AUTO
+            setIntTagIfAvailable("com.mediatek.hdrfeature.hdrMode", 2)
+            // com.mediatek.mfnrfeature.mfbmode: 1 = MFLL (Multi-Frame Noise Reduction)
+            setIntTagIfAvailable("com.mediatek.mfnrfeature.mfbmode", 1)
+            // com.mediatek.mfnrfeature.aismode: 1 = AI Image Stabilization ON
+            setIntTagIfAvailable("com.mediatek.mfnrfeature.aismode", 1)
+        } catch (t: Throwable) {
+            Log.w("Reno14FreshCam", "Iniezione MTK vendor tags saltata: ${t.message}")
         }
     }
 
@@ -473,7 +503,8 @@ class FreshCameraEngine(
                 manualFocusDistance = if (state.focusMode == FocusMode.MANUAL) state.manualFocusDistance else 0.5f,
                 isoValue = if (state.captureFormat == CaptureFormat.PRO) state.isoValue else 0,
                 shutterSpeedDenom = if (state.captureFormat == CaptureFormat.PRO) state.shutterSpeedDenom else 0,
-                jpegQuality = state.jpegQuality
+                jpegQuality = state.jpegQuality,
+                mtkVendorHdrMfnrEnabled = state.mtkVendorHdrMfnrEnabled
             )
 
             if (!forceRebind && camera != null && currentBindSignature == newSig) {
@@ -547,6 +578,11 @@ class FreshCameraEngine(
                 cExt.setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
                 cExt.setCaptureRequestOption(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
                 cExt.setCaptureRequestOption(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
+
+                // v32: Iniezione sperimentale vendor tags MediaTek (HDR + MFNR + AIS) su ID0 quando attiva
+                if (state.mtkVendorHdrMfnrEnabled && state.activeLens != LensType.FRONT && state.captureFormat == CaptureFormat.NORMAL) {
+                    injectMtkVendorTags(cExt, if (useLogicalBack) "0" else (cameraIdForLens(state.activeLens) ?: "0"))
+                }
 
                 val oisMode = if (state.stabilizationEnabled) {
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON

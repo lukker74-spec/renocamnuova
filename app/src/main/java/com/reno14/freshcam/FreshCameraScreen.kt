@@ -264,6 +264,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
         previewView,
         state.activeLens,
         state.hwTeleBoostEnabled,
+        state.mtkVendorHdrMfnrEnabled,
         state.captureFormat,
         state.forceLogicalHwExtensions,
         state.videoResolution,
@@ -1174,7 +1175,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("Impostazioni Foto & RAW Multi-Frame (v31)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Impostazioni Foto, MTK HW & LiteRT GPU (v32)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     val vendorReport = remember(engine) { engine.inspectVendorTags() }
                     Text("Vendor tags: $vendorReport", fontSize = 10.sp, color = Color(0xFFFFD54F))
                     Spacer(modifier = Modifier.height(4.dp))
@@ -1203,7 +1204,13 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                     HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    Text("BOOST HARDWARE TELEOBIETTIVO (PIPELINE OPPO)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF81C784))
+                    Text("BOOST HARDWARE MTK & TELE (PIPELINE OPPO)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF81C784))
+                    ToggleRow(
+                        title = "Forzatura MTK HW HDR + MFNR (Sperimentale)",
+                        subtitle = "Inietta hdrMode, mfbmode e aismode MediaTek direttamente sugli scatti ID0 senza root",
+                        checked = state.mtkVendorHdrMfnrEnabled,
+                        onChange = { state = state.copy(mtkVendorHdrMfnrEnabled = it) }
+                    )
                     ToggleRow(
                         title = "Potenziamento Hardware Tele (HW Tele+)",
                         subtitle = "Usa la pipeline multi-frame Notte di Oppo in automatico da 3.5x in su anche in Foto (salvataggio diretto anti-blocco)",

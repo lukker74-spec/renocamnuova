@@ -83,7 +83,7 @@ enum class UnifiedAiPreset(
     LOCAL_LOW("AI Bassa", "AI Locale · Bassa (HDR + Dettaglio Rapido)", true, false, 1, false),
     LOCAL_MED("AI Media", "AI Locale · Media (HDR + Ombre + Nitidezza)", true, false, 2, false),
     LOCAL_HIGH("AI Alta", "AI Locale · Alta (Massimo Contrasto & Dettaglio)", true, false, 3, false),
-    TFLITE_SR("TFLite SR", "TFLite SR Adattivo (Leggero 1x · Forte su Zoom)", true, false, 1, true),
+    TFLITE_SR("LiteRT GPU", "LiteRT GPU SR (Real-ESRGAN x4v3 · Ott 2026)", true, false, 1, true),
     CLOUD_FREE_MED("Cloud Media", "Cloud Esterno · Media", true, true, 2, false),
     CLOUD_FREE_HIGH("Cloud Alta", "Cloud Esterno · Alta", true, true, 3, false)
 }
@@ -169,6 +169,7 @@ data class FreshCamState(
     val detectedLenses: List<PhysicalLensInfo> = emptyList(),
     // v24: Usa ExtensionMode.NIGHT di Oppo sulla camera logica per potenziare il Teleobiettivo (>= 3.5x) anche in Foto
     val hwTeleBoostEnabled: Boolean = false,
+    val mtkVendorHdrMfnrEnabled: Boolean = false,
     val forceLogicalHwExtensions: Boolean = true,
     val activeHardwareExtension: String? = null,
     val hwExtensionsReport: String = "Scansione estensioni HW...",

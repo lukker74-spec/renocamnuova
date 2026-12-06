@@ -12,8 +12,8 @@ android {
         applicationId = "com.reno14.freshcam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 37
-        versionName = "31.0.0-logical-zoom-raw"
+        versionCode = 38
+        versionName = "32.0.0-mtk-gpu-litert"
     }
 
     buildTypes {
@@ -65,4 +65,6 @@ dependencies {
 
     // TensorFlow Lite per QuickSRNet (pl_f28b5.tflite)
     implementation("org.tensorflow:tensorflow-lite:2.16.1")
+    implementation("org.tensorflow:tensorflow-lite-gpu:2.16.1")
+    implementation("org.tensorflow:tensorflow-lite-gpu-api:2.16.1")
 }

@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.util.Log
 import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
+import org.tensorflow.lite.gpu.CompatibilityList
+import org.tensorflow.lite.gpu.GpuDelegate
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -17,12 +19,12 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Esecutore TFLite v28 (QuickSRNetMedium / pl_f28b5.tflite) ottimizzato per Reno 14:
- * - XNNPACK 4 thread (con fallback automatico) -> inferenza rapida senza bloccare la camera.
- * - Elaborazione a strisce a bassissimo uso RAM (~15-30 MB extra invece di 350 MB) per
- *   piena compatibilità con Tele HW+ (ExtensionMode.NIGHT).
- * - Super-Resolution Residuale (SR - Bicubic): estrae solo il dettaglio reale ricostruito
- *   dalla rete neurale e lo applica sulla foto nativa senza sfocare i 12/50MP a 1x!
+ * Esecutore LiteRT / TFLite v32 ottimizzato per OPPO Reno 14:
+ * - Accelerazione GPU Delegate (FP16) con fallback automatico a CPU XNNPACK 4 thread.
+ * - Rilevamento automatico del layout tensori NCHW ([1, 3, H, W]) e NHWC ([1, H, W, 3]):
+ *   piena compatibilità con il nuovo realesr_general_x4v3.tflite (LiteRT Ott 2026)
+ *   e con i modelli Qualcomm NHWC (Real-ESRGAN-x4plus / General-x4v3).
+ * - Super-Resolution Residuale (SR - Bicubic) a strisce a bassissima RAM.
  */
 class TfliteSuperResRunner(
     private val context: Context,
@@ -35,10 +37,14 @@ class TfliteSuperResRunner(
     private data class LoadedModel(
         val assetName: String,
         val interpreter: Interpreter,
+        val gpuDelegate: GpuDelegate?,
+        val usingGpu: Boolean,
         val inH: Int,
         val inW: Int,
+        val inIsNchw: Boolean,
         val outH: Int,
         val outW: Int,
+        val outIsNchw: Boolean,
         val inputDataType: DataType,
         val outputDataType: DataType,
         val inScale: Float,
@@ -121,23 +127,53 @@ class TfliteSuperResRunner(
                 return@synchronized null
             }
             val mapped = mapAssetToBuffer(modelAsset) ?: return@synchronized null
-            val interpreter = try {
-                val opts = Interpreter.Options().apply {
-                    numThreads = 4
-                    useXNNPACK = true
-                }
-                Interpreter(mapped, opts)
-            } catch (_: Throwable) {
-                try {
-                    val fallbackOpts = Interpreter.Options().apply {
-                        numThreads = 3
-                        useXNNPACK = false
+
+            var activeGpuDelegate: GpuDelegate? = null
+            var usingGpu = false
+            var interpreter: Interpreter? = null
+
+            // 1) Tentativo primario: GPU Delegate FP16 (velocissimo su Real-ESRGAN x4v3 LiteRT)
+            try {
+                val compatList = CompatibilityList()
+                if (compatList.isDelegateSupportedOnThisDevice) {
+                    val gpuOpts = compatList.bestOptionsForThisDevice
+                    val delegate = GpuDelegate(gpuOpts)
+                    val opts = Interpreter.Options().apply {
+                        addDelegate(delegate)
                     }
-                    Interpreter(mapped, fallbackOpts)
-                } catch (t: Throwable) {
-                    lastError = "$modelAsset:${t.javaClass.simpleName}:${(t.message ?: "init").take(32)}"
-                    Log.e(TAG, "Errore init Interpreter $modelAsset", t)
-                    return@synchronized null
+                    interpreter = Interpreter(mapped, opts)
+                    activeGpuDelegate = delegate
+                    usingGpu = true
+                    Log.i(TAG, "LiteRT GPU Delegate attivato per $modelAsset")
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "GPU Delegate non disponibile, passo a CPU XNNPACK: ${t.message}")
+                try { activeGpuDelegate?.close() } catch (_: Throwable) {}
+                activeGpuDelegate = null
+                usingGpu = false
+                interpreter = null
+            }
+
+            // 2) Fallback: CPU XNNPACK 4 thread
+            if (interpreter == null) {
+                interpreter = try {
+                    val opts = Interpreter.Options().apply {
+                        numThreads = 4
+                        useXNNPACK = true
+                    }
+                    Interpreter(mapped, opts)
+                } catch (_: Throwable) {
+                    try {
+                        val fallbackOpts = Interpreter.Options().apply {
+                            numThreads = 3
+                            useXNNPACK = false
+                        }
+                        Interpreter(mapped, fallbackOpts)
+                    } catch (t: Throwable) {
+                        lastError = "$modelAsset:${t.javaClass.simpleName}:${(t.message ?: "init").take(32)}"
+                        Log.e(TAG, "Errore init Interpreter $modelAsset", t)
+                        return@synchronized null
+                    }
                 }
             }
 
@@ -147,21 +183,46 @@ class TfliteSuperResRunner(
                 val inShape = inTensor.shape()
                 val outShape = outTensor.shape()
 
-                val inH = if (inShape.size >= 3 && inShape[1] > 0) inShape[1] else 128
-                val inW = if (inShape.size >= 3 && inShape[2] > 0) inShape[2] else 128
-                val outH = if (outShape.size >= 3 && outShape[1] > 0) outShape[1] else inH * 4
-                val outW = if (outShape.size >= 3 && outShape[2] > 0) outShape[2] else inW * 4
+                val inIsNchw = (inShape.size == 4 && inShape[1] == 3 && inShape[2] > 3 && inShape[3] > 3)
+                val inH = when {
+                    inIsNchw -> inShape[2]
+                    inShape.size >= 3 && inShape[1] > 0 -> inShape[1]
+                    else -> 128
+                }
+                val inW = when {
+                    inIsNchw -> inShape[3]
+                    inShape.size >= 3 && inShape[2] > 0 -> inShape[2]
+                    else -> 128
+                }
+
+                val outIsNchw = (outShape.size == 4 && outShape[1] == 3 && outShape[2] > 3 && outShape[3] > 3)
+                val outH = when {
+                    outIsNchw -> outShape[2]
+                    outShape.size >= 3 && outShape[1] > 0 -> outShape[1]
+                    else -> inH * 4
+                }
+                val outW = when {
+                    outIsNchw -> outShape[3]
+                    outShape.size >= 3 && outShape[2] > 0 -> outShape[2]
+                    else -> inW * 4
+                }
 
                 val inQ = inTensor.quantizationParams()
                 val outQ = outTensor.quantizationParams()
 
+                Log.i(TAG, "Modello caricato: gpu=$usingGpu in=${inW}x${inH}(nchw=$inIsNchw) out=${outW}x${outH}(nchw=$outIsNchw)")
+
                 val model = LoadedModel(
                     assetName = modelAsset,
                     interpreter = interpreter,
+                    gpuDelegate = activeGpuDelegate,
+                    usingGpu = usingGpu,
                     inH = inH,
                     inW = inW,
+                    inIsNchw = inIsNchw,
                     outH = outH,
                     outW = outW,
+                    outIsNchw = outIsNchw,
                     inputDataType = inTensor.dataType(),
                     outputDataType = outTensor.dataType(),
                     inScale = if (inQ.scale > 0f) inQ.scale else 1.0f / 255.0f,
@@ -174,6 +235,7 @@ class TfliteSuperResRunner(
             } catch (t: Throwable) {
                 lastError = "$modelAsset:${t.javaClass.simpleName}"
                 try { interpreter.close() } catch (_: Throwable) {}
+                try { activeGpuDelegate?.close() } catch (_: Throwable) {}
                 null
             }
         }
@@ -214,9 +276,11 @@ class TfliteSuperResRunner(
         val h = model.inH
         val ow = model.outW
         val oh = model.outH
-        val totalOut = ow * oh * 3
+        val inPlane = w * h
+        val outPlane = ow * oh
+        val totalOut = outPlane * 3
 
-        val pixels = IntArray(w * h)
+        val pixels = IntArray(inPlane)
         tileIn.getPixels(pixels, 0, w, 0, 0, w, h)
 
         val isQuantIn = model.inputDataType == DataType.UINT8 || model.inputDataType == DataType.INT8
@@ -224,19 +288,34 @@ class TfliteSuperResRunner(
 
         inBuf.clear()
         if (isQuantIn) {
-            for (p in pixels) {
-                inBuf.put(quantizeChannel((p ushr 16) and 0xFF, model))
-                inBuf.put(quantizeChannel((p ushr 8) and 0xFF, model))
-                inBuf.put(quantizeChannel(p and 0xFF, model))
+            if (model.inIsNchw) {
+                for (p in pixels) inBuf.put(quantizeChannel((p ushr 16) and 0xFF, model))
+                for (p in pixels) inBuf.put(quantizeChannel((p ushr 8) and 0xFF, model))
+                for (p in pixels) inBuf.put(quantizeChannel(p and 0xFF, model))
+            } else {
+                for (p in pixels) {
+                    inBuf.put(quantizeChannel((p ushr 16) and 0xFF, model))
+                    inBuf.put(quantizeChannel((p ushr 8) and 0xFF, model))
+                    inBuf.put(quantizeChannel(p and 0xFF, model))
+                }
             }
         } else {
             val inv255 = 1.0f / 255.0f
             val fIn = inBuf.asFloatBuffer()
-            var idx = 0
-            for (p in pixels) {
-                fIn.put(idx++, ((p ushr 16) and 0xFF) * inv255)
-                fIn.put(idx++, ((p ushr 8) and 0xFF) * inv255)
-                fIn.put(idx++, (p and 0xFF) * inv255)
+            if (model.inIsNchw) {
+                for (i in 0 until inPlane) {
+                    val p = pixels[i]
+                    fIn.put(i, ((p ushr 16) and 0xFF) * inv255)
+                    fIn.put(inPlane + i, ((p ushr 8) and 0xFF) * inv255)
+                    fIn.put(inPlane * 2 + i, (p and 0xFF) * inv255)
+                }
+            } else {
+                var idx = 0
+                for (p in pixels) {
+                    fIn.put(idx++, ((p ushr 16) and 0xFF) * inv255)
+                    fIn.put(idx++, ((p ushr 8) and 0xFF) * inv255)
+                    fIn.put(idx++, (p and 0xFF) * inv255)
+                }
             }
         }
         inBuf.rewind()
@@ -247,47 +326,68 @@ class TfliteSuperResRunner(
 
         // Confronto con upscaling bilineare dello stesso tileIn per estrarre SOLO il residuo neurale puro
         val baseUp = Bitmap.createScaledBitmap(tileIn, ow, oh, true)
-        val basePx = IntArray(ow * oh)
+        val basePx = IntArray(outPlane)
         baseUp.getPixels(basePx, 0, ow, 0, 0, ow, oh)
         if (!baseUp.isRecycled) baseUp.recycle()
 
-        val lumaDelta = FloatArray(ow * oh)
+        val lumaDelta = FloatArray(outPlane)
         if (isQuantOut) {
             val outBytes = ByteArray(totalOut)
             outBuf.get(outBytes)
-            var oIdx = 0
-            for (i in lumaDelta.indices) {
-                val r = dequantizeTo255(outBytes[oIdx++], model)
-                val g = dequantizeTo255(outBytes[oIdx++], model)
-                val b = dequantizeTo255(outBytes[oIdx++], model)
-                val bp = basePx[i]
-                val ySr = 0.299f * r + 0.587f * g + 0.114f * b
-                val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
-                lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
+            if (model.outIsNchw) {
+                val gOff = outPlane
+                val bOff = outPlane * 2
+                for (i in 0 until outPlane) {
+                    val r = dequantizeTo255(outBytes[i], model)
+                    val g = dequantizeTo255(outBytes[gOff + i], model)
+                    val b = dequantizeTo255(outBytes[bOff + i], model)
+                    val bp = basePx[i]
+                    val ySr = 0.299f * r + 0.587f * g + 0.114f * b
+                    val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
+                    lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
+                }
+            } else {
+                var oIdx = 0
+                for (i in 0 until outPlane) {
+                    val r = dequantizeTo255(outBytes[oIdx++], model)
+                    val g = dequantizeTo255(outBytes[oIdx++], model)
+                    val b = dequantizeTo255(outBytes[oIdx++], model)
+                    val bp = basePx[i]
+                    val ySr = 0.299f * r + 0.587f * g + 0.114f * b
+                    val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
+                    lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
+                }
             }
         } else {
             val fOut = outBuf.asFloatBuffer()
-            var oIdx = 0
-            for (i in lumaDelta.indices) {
-                val r = safeByte(fOut.get(oIdx++) * 255.0f)
-                val g = safeByte(fOut.get(oIdx++) * 255.0f)
-                val b = safeByte(fOut.get(oIdx++) * 255.0f)
-                val bp = basePx[i]
-                val ySr = 0.299f * r + 0.587f * g + 0.114f * b
-                val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
-                lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
+            if (model.outIsNchw) {
+                val gOff = outPlane
+                val bOff = outPlane * 2
+                for (i in 0 until outPlane) {
+                    val r = safeByte(fOut.get(i).coerceIn(0f, 1f) * 255.0f)
+                    val g = safeByte(fOut.get(gOff + i).coerceIn(0f, 1f) * 255.0f)
+                    val b = safeByte(fOut.get(bOff + i).coerceIn(0f, 1f) * 255.0f)
+                    val bp = basePx[i]
+                    val ySr = 0.299f * r + 0.587f * g + 0.114f * b
+                    val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
+                    lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
+                }
+            } else {
+                var oIdx = 0
+                for (i in 0 until outPlane) {
+                    val r = safeByte(fOut.get(oIdx++).coerceIn(0f, 1f) * 255.0f)
+                    val g = safeByte(fOut.get(oIdx++).coerceIn(0f, 1f) * 255.0f)
+                    val b = safeByte(fOut.get(oIdx++).coerceIn(0f, 1f) * 255.0f)
+                    val bp = basePx[i]
+                    val ySr = 0.299f * r + 0.587f * g + 0.114f * b
+                    val yBase = 0.299f * ((bp ushr 16) and 0xFF) + 0.587f * ((bp ushr 8) and 0xFF) + 0.114f * (bp and 0xFF)
+                    lumaDelta[i] = (ySr - yBase).coerceIn(-38f, 38f)
+                }
             }
         }
         return lumaDelta
     }
 
-    /**
-     * Forza adattiva del residuo neurale TFLite in base allo zoom:
-     * - 1x (< 2.0x): intervento leggero e pulito (0.45) senza sfocare la foto nativa
-     * - Zoom medio (2.0x..4.9x): rinforzo dettaglio tele (0.70)
-     * - Zoom spinto (5.0x..9.9x): forte ricostruzione bordi (0.95)
-     * - Zoom estremo (>= 10.0x): ricostruzione massima (1.20)
-     */
     fun computeAdaptiveGain(displayZoom: Float): Float {
         return when {
             displayZoom < 2.0f -> 0.45f
@@ -303,7 +403,6 @@ class TfliteSuperResRunner(
             val srcW = source.width.coerceAtLeast(1)
             val srcH = source.height.coerceAtLeast(1)
 
-            // Griglia 3x3 su una mappa residua compatta (max 1024px) -> velocissima e bassissima RAM (~4 MB)
             val maxMapSide = if (displayZoom >= 5.0f) 1152 else 960
             val scaleDown = max(srcW, srcH).toFloat() / maxMapSide.toFloat()
             val mapW = if (scaleDown > 1f) (srcW / scaleDown).roundToInt().coerceAtLeast(256) else srcW
@@ -383,7 +482,6 @@ class TfliteSuperResRunner(
                 accDelta[i] = if (ws > 0.0001f) accDelta[i] / ws else 0f
             }
 
-            // Applicazione a strisce (128 righe alla volta) direttamente in-place su una copia mutabile (o source se già mutabile)
             val outBmp = if (source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
                 source
             } else {
@@ -436,7 +534,8 @@ class TfliteSuperResRunner(
             }
 
             val pct = (gain * 100f).roundToInt()
-            outBmp to "TFLite SR $pct%"
+            val backend = if (model.usingGpu) "LiteRT GPU" else "LiteRT CPU"
+            outBmp to "$backend SR $pct%"
         } catch (t: Throwable) {
             lastError = "${model.assetName}:${t.javaClass.simpleName}:${(t.message ?: "run").take(32)}"
             Log.e(TAG, "Errore inferenza ${model.assetName}", t)
@@ -446,7 +545,9 @@ class TfliteSuperResRunner(
 
     fun close() {
         synchronized(lock) {
-            try { loadedModel?.interpreter?.close() } catch (_: Throwable) {} finally { loadedModel = null }
+            try { loadedModel?.interpreter?.close() } catch (_: Throwable) {}
+            try { loadedModel?.gpuDelegate?.close() } catch (_: Throwable) {}
+            loadedModel = null
         }
     }
 }
