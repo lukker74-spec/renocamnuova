@@ -1,4 +1,4 @@
-name: Build Reno14 FreshCam v31 Logical Zoom & RAW APK (Real-ESRGAN x4plus 64MB)
+name: Build Reno14 FreshCam v32 MTK HW & LiteRT GPU APK
 
 on:
   push:
@@ -28,17 +28,24 @@ jobs:
             echo "dir=$(dirname "$FOUND")" >> $GITHUB_OUTPUT
           fi
 
-      - name: Download Real-ESRGAN-x4plus (64 MB) into app assets
+      - name: Download Real-ESRGAN General x4v3 LiteRT GPU (Oct 2026)
         working-directory: ${{ steps.find_dir.outputs.dir }}
         run: |
           mkdir -p app/src/main/assets
-          curl -fSL --retry 3 --retry-delay 2 \
-            "https://huggingface.co/qualcomm/Real-ESRGAN-x4plus/resolve/83a62b3ff0a164a3b0db52a395f4f849c20030db/Real-ESRGAN-x4plus.tflite" \
-            -o app/src/main/assets/pl_f28b5.tflite
+          if curl -fSL --retry 3 --retry-delay 2 \
+            "https://huggingface.co/litert-community/real-esrgan-x4v3-litert/resolve/main/realesr_general_x4v3.tflite" \
+            -o app/src/main/assets/pl_f28b5.tflite; then
+            echo "Scaricato realesr_general_x4v3.tflite (LiteRT GPU Ott 2026)"
+          else
+            echo "Fallback a Qualcomm Real-ESRGAN-General-x4v3.tflite"
+            curl -fSL --retry 3 --retry-delay 2 \
+              "https://huggingface.co/qualcomm/Real-ESRGAN-General-x4v3/resolve/1c35aaef5f4c057eb07da23bd68a09e03cca928a/Real-ESRGAN-General-x4v3.tflite" \
+              -o app/src/main/assets/pl_f28b5.tflite
+          fi
           ls -lh app/src/main/assets/pl_f28b5.tflite
           SIZE=$(stat -c%s app/src/main/assets/pl_f28b5.tflite)
-          if [ "$SIZE" -lt 50000000 ]; then
-            echo "ERRORE: file scaricato troppo piccolo ($SIZE bytes), download fallito."
+          if [ "$SIZE" -lt 1000000 ]; then
+            echo "ERRORE: file modello troppo piccolo ($SIZE bytes)."
             exit 1
           fi
 
@@ -60,12 +67,12 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Debug APK (v31 + x4plus 64MB)
+      - name: Build Debug APK (v32)
         working-directory: ${{ steps.find_dir.outputs.dir }}
         run: gradle assembleDebug --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Reno14-FreshCam-v31-x4plus64MB-APK
+          name: Reno14-FreshCam-v32-MtkGpuLiteRT-APK
           path: ${{ steps.find_dir.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
