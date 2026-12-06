@@ -1,4 +1,4 @@
-name: Build Reno14 FreshCam v31 Logical Zoom & RAW APK
+name: Build Reno14 FreshCam v31 Logical Zoom & RAW APK (Real-ESRGAN x4plus 64MB)
 
 on:
   push:
@@ -28,14 +28,19 @@ jobs:
             echo "dir=$(dirname "$FOUND")" >> $GITHUB_OUTPUT
           fi
 
-      - name: Ensure TFLite model is in app assets
+      - name: Download Real-ESRGAN-x4plus (64 MB) into app assets
         working-directory: ${{ steps.find_dir.outputs.dir }}
         run: |
           mkdir -p app/src/main/assets
-          if [ -f "pl_f28b5.tflite" ] && [ ! -f "app/src/main/assets/pl_f28b5.tflite" ]; then
-            cp -f pl_f28b5.tflite app/src/main/assets/pl_f28b5.tflite
-          fi
+          curl -fSL --retry 3 --retry-delay 2 \
+            "https://huggingface.co/qualcomm/Real-ESRGAN-x4plus/resolve/83a62b3ff0a164a3b0db52a395f4f849c20030db/Real-ESRGAN-x4plus.tflite" \
+            -o app/src/main/assets/pl_f28b5.tflite
           ls -lh app/src/main/assets/pl_f28b5.tflite
+          SIZE=$(stat -c%s app/src/main/assets/pl_f28b5.tflite)
+          if [ "$SIZE" -lt 50000000 ]; then
+            echo "ERRORE: file scaricato troppo piccolo ($SIZE bytes), download fallito."
+            exit 1
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -55,12 +60,12 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Debug APK (v31)
+      - name: Build Debug APK (v31 + x4plus 64MB)
         working-directory: ${{ steps.find_dir.outputs.dir }}
         run: gradle assembleDebug --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Reno14-FreshCam-v31-LogicalZoomAndRaw-APK
+          name: Reno14-FreshCam-v31-x4plus64MB-APK
           path: ${{ steps.find_dir.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
