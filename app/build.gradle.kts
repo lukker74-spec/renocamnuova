@@ -12,8 +12,8 @@ android {
         applicationId = "com.reno14.freshcam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 40
-        versionName = "34.0.0-gpu-opencl-hq"
+        versionCode = 41
+        versionName = "35.0.0-mtk-tele-dual-sr"
     }
 
     buildTypes {

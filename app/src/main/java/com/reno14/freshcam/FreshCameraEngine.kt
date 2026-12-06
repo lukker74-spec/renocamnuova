@@ -296,10 +296,13 @@ class FreshCameraEngine(
 
             // com.mediatek.hdrfeature.hdrMode: 1 = ON / 2 = AUTO
             setIntTagIfAvailable("com.mediatek.hdrfeature.hdrMode", 2)
+            setIntTagIfAvailable("com.mediatek.hdrfeature.SessionParamhdrMode", 2)
             // com.mediatek.mfnrfeature.mfbmode: 1 = MFLL (Multi-Frame Noise Reduction)
             setIntTagIfAvailable("com.mediatek.mfnrfeature.mfbmode", 1)
             // com.mediatek.mfnrfeature.aismode: 1 = AI Image Stabilization ON
             setIntTagIfAvailable("com.mediatek.mfnrfeature.aismode", 1)
+            // com.mediatek.mfnrfeature.dozipwithbss: 1 = BSS frame selection enabled
+            setIntTagIfAvailable("com.mediatek.mfnrfeature.dozipwithbss", 1)
         } catch (t: Throwable) {
             Log.w("Reno14FreshCam", "Iniezione MTK vendor tags saltata: ${t.message}")
         }
@@ -579,9 +582,17 @@ class FreshCameraEngine(
                 cExt.setCaptureRequestOption(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
                 cExt.setCaptureRequestOption(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
 
-                // v32: Iniezione sperimentale vendor tags MediaTek (HDR + MFNR + AIS) su ID0 quando attiva
+                // v35: Iniezione vendor tags MediaTek (HDR + MFNR + AIS + SessionParam + BSS) su ID0 e Tele
                 if (state.mtkVendorHdrMfnrEnabled && state.activeLens != LensType.FRONT && state.captureFormat == CaptureFormat.NORMAL) {
-                    injectMtkVendorTags(cExt, if (useLogicalBack) "0" else (cameraIdForLens(state.activeLens) ?: "0"))
+                    val targetCamId = when {
+                        useLogicalBack && state.displayZoom >= 3.45f -> cameraIdForLens(LensType.TELE_50MP) ?: "0"
+                        useLogicalBack -> "0"
+                        else -> cameraIdForLens(state.activeLens) ?: "0"
+                    }
+                    injectMtkVendorTags(cExt, "0")
+                    if (targetCamId != "0") {
+                        injectMtkVendorTags(cExt, targetCamId)
+                    }
                 }
 
                 val oisMode = if (state.stabilizationEnabled) {
@@ -710,12 +721,15 @@ class FreshCameraEngine(
                 if (zs == null || boundRef !== camera) return@observe
                 currentMaxHwZoomRatio = zs.maxZoomRatio
                 onZoomBounds(zs.minZoomRatio, zs.maxZoomRatio)
-                val pending = pendingZoomAfterBind
-                if (pending != null) {
-                    val clamped = pending.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
+                val activeWanted = pendingZoomAfterBind ?: lastBoundState?.let { st ->
+                    if (currentBindSignature?.useLogical == true) st.displayZoom.coerceAtLeast(0.6f) else st.lensZoomRatio
+                }
+                if (activeWanted != null && activeWanted > 1.05f) {
+                    val clamped = activeWanted.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
                     if (abs(zs.zoomRatio - clamped) > 0.08f) {
+                        pendingZoomAfterBind = activeWanted
                         boundRef.cameraControl.setZoomRatio(clamped)
-                    } else if (zs.maxZoomRatio > 1.05f || pending <= 1.05f) {
+                    } else if (zs.maxZoomRatio > 1.05f) {
                         pendingZoomAfterBind = null
                     }
                 }

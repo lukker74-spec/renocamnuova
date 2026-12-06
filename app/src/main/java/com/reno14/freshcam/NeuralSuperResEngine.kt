@@ -133,7 +133,12 @@ class NeuralSuperResEngine(private val context: Context) {
         if (!aiPreset.isEnabled) {
             parts.add(if (isTeleLens) "Tele (AI Off)" else "Ottica Pura (AI Off)")
         } else if (aiPreset.isTfliteSr) {
-            val (srBmp, srLabel) = tfliteRunner.enhanceBitmapResidual(working, displayZoom)
+            val chosenAsset = if (aiPreset == UnifiedAiPreset.SR_64MB) {
+                "realesrgan_x4plus_64mb.tflite"
+            } else {
+                "pl_f28b5.tflite"
+            }
+            val (srBmp, srLabel) = tfliteRunner.enhanceBitmapResidual(working, displayZoom, chosenAsset)
             val secStr = String.format(Locale.US, "%.2fs", (SystemClock.elapsedRealtime() - t0) / 1000.0)
             if (srBmp != null) {
                 if (srBmp !== working && working !== sourceFrame && !working.isRecycled) working.recycle()

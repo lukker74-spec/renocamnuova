@@ -116,17 +116,27 @@ class TfliteSuperResRunner(
         }
     }
 
-    private fun getOrLoadModel(): LoadedModel? {
+    private var loadedAssetName: String? = null
+
+    private fun getOrLoadModel(targetAsset: String): LoadedModel? {
         return synchronized(lock) {
+            if (loadedAssetName != targetAsset && loadedModel != null) {
+                try { loadedModel?.interpreter?.close() } catch (_: Throwable) {}
+                try { loadedModel?.gpuDelegate?.close() } catch (_: Throwable) {}
+                loadedModel = null
+                checked = false
+                lastError = ""
+            }
+            loadedAssetName = targetAsset
             loadedModel?.let { return@synchronized it }
             if (checked) return@synchronized null
             checked = true
 
-            if (!assetExists(modelAsset)) {
-                lastError = "$modelAsset:non_presente_in_apk"
+            if (!assetExists(targetAsset)) {
+                lastError = "$targetAsset:non_presente_in_apk"
                 return@synchronized null
             }
-            val mapped = mapAssetToBuffer(modelAsset) ?: return@synchronized null
+            val mapped = mapAssetToBuffer(targetAsset) ?: return@synchronized null
 
             var activeGpuDelegate: GpuDelegate? = null
             var usingGpu = false
@@ -216,7 +226,7 @@ class TfliteSuperResRunner(
                 Log.i(TAG, "Modello caricato: gpu=$usingGpu in=${inW}x${inH}(nchw=$inIsNchw) out=${outW}x${outH}(nchw=$outIsNchw)")
 
                 val model = LoadedModel(
-                    assetName = modelAsset,
+                    assetName = targetAsset,
                     interpreter = interpreter,
                     gpuDelegate = activeGpuDelegate,
                     usingGpu = usingGpu,
@@ -400,8 +410,8 @@ class TfliteSuperResRunner(
         }
     }
 
-    fun enhanceBitmapResidual(source: Bitmap, displayZoom: Float): Pair<Bitmap?, String> {
-        val model = getOrLoadModel() ?: return null to ""
+    fun enhanceBitmapResidual(source: Bitmap, displayZoom: Float, targetAsset: String = modelAsset): Pair<Bitmap?, String> {
+        val model = getOrLoadModel(targetAsset) ?: return null to ""
         return try {
             val srcW = source.width.coerceAtLeast(1)
             val srcH = source.height.coerceAtLeast(1)

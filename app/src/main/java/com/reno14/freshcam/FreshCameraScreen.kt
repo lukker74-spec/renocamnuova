@@ -1029,7 +1029,8 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                             UnifiedAiPreset.LOCAL_LOW,
                             UnifiedAiPreset.LOCAL_MED,
                             UnifiedAiPreset.LOCAL_HIGH,
-                            UnifiedAiPreset.TFLITE_SR
+                            UnifiedAiPreset.TFLITE_SR,
+                            UnifiedAiPreset.SR_64MB
                         ).forEach { preset ->
                             FilterChip(
                                 selected = state.aiPreset == preset,
@@ -1203,7 +1204,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("Impostazioni Foto, MTK HW & LiteRT GPU (v34)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Impostazioni Foto, MTK HW & LiteRT GPU (v35)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     val vendorReport = remember(engine) { engine.inspectVendorTags() }
                     Text("Vendor tags: $vendorReport", fontSize = 10.sp, color = Color(0xFFFFD54F))
                     Spacer(modifier = Modifier.height(4.dp))
