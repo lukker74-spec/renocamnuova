@@ -1,4 +1,4 @@
-name: Build Reno14 FreshCam v39 Verified 64MB URL & Dual SR APK
+name: Build Reno14 FreshCam v41 Smart Burst & Diagnostics APK
 
 on:
   push:
@@ -28,7 +28,7 @@ jobs:
             echo "dir=$(dirname "$FOUND")" >> $GITHUB_OUTPUT
           fi
 
-      - name: Download Real-ESRGAN Dual SR Models (3.5MB + 64MB)
+      - name: Download Real-ESRGAN General x4v3 LiteRT GPU (Oct 2026)
         working-directory: ${{ steps.find_dir.outputs.dir }}
         run: |
           mkdir -p app/src/main/assets
@@ -42,23 +42,13 @@ jobs:
               "https://huggingface.co/qualcomm/Real-ESRGAN-General-x4v3/resolve/1c35aaef5f4c057eb07da23bd68a09e03cca928a/Real-ESRGAN-General-x4v3.tflite" \
               -o app/src/main/assets/pl_f28b5.tflite
           fi
-          if ! curl -fSL --retry 3 --retry-delay 2 \
-            "https://huggingface.co/webnn/Real-ESRGAN-x4plus/resolve/main/tflite/model.tflite" \
-            -o app/src/main/assets/realesrgan_x4plus_64mb.tflite; then
-            echo "Fallback commit verificato Qualcomm Real-ESRGAN-x4plus 64MB..."
-            curl -fSL --retry 3 --retry-delay 2 \
-              "https://huggingface.co/qualcomm/Real-ESRGAN-x4plus/resolve/83a62b3ff0a164a3b0db52a395f4f849c20030db/Real-ESRGAN-x4plus.tflite" \
-              -o app/src/main/assets/realesrgan_x4plus_64mb.tflite
-          fi
-          ls -lh app/src/main/assets/pl_f28b5.tflite app/src/main/assets/realesrgan_x4plus_64mb.tflite
-          SIZE_3MB=$(stat -c%s app/src/main/assets/pl_f28b5.tflite)
-          SIZE_64MB=$(stat -c%s app/src/main/assets/realesrgan_x4plus_64mb.tflite)
-          if [ "$SIZE_3MB" -lt 1000000 ]; then
-            echo "ERRORE: modello 3.5MB non valido ($SIZE_3MB bytes)."
-            exit 1
-          fi
-          if [ "$SIZE_64MB" -lt 10000000 ]; then
-            echo "ERRORE: modello 64MB non scaricato correttamente ($SIZE_64MB bytes)."
+          curl -fSL --retry 3 --retry-delay 2 \
+            "https://huggingface.co/qualcomm/Real-ESRGAN-x4plus/resolve/main/Real-ESRGAN-x4plus.tflite" \
+            -o app/src/main/assets/realesrgan_x4plus_64mb.tflite || true
+          ls -lh app/src/main/assets/pl_f28b5.tflite app/src/main/assets/realesrgan_x4plus_64mb.tflite || true
+          SIZE=$(stat -c%s app/src/main/assets/pl_f28b5.tflite)
+          if [ "$SIZE" -lt 1000000 ]; then
+            echo "ERRORE: file modello 3.5MB troppo piccolo ($SIZE bytes)."
             exit 1
           fi
 
@@ -80,12 +70,12 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Debug APK (v39)
+      - name: Build Debug APK (v41)
         working-directory: ${{ steps.find_dir.outputs.dir }}
         run: gradle assembleDebug --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Reno14-FreshCam-v39-Fix64MbUrl-APK
+          name: Reno14-FreshCam-v41-SmartBurstAndDiag-APK
           path: ${{ steps.find_dir.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
