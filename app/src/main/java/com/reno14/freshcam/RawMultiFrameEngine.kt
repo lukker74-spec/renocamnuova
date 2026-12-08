@@ -565,4 +565,358 @@ class RawMultiFrameEngine {
         out.setPixels(px, 0, w, 0, 0, w, h)
         return out
     }
+
+    /**
+     * v40 Multi-Frame Bitmap Fusion:
+     * Allinea rapidamente una raffica di bitmap (3-5 frame) rispetto al frame base tramite
+     * ricerca a blocchi su luminanza, scarta/attenua le aree con movimento (anti-ghosting)
+     * e fonde i campioni con recupero dei micro-dettagli e protezione delle alte luci.
+     */
+    fun mergeAlignedBitmapBurst(
+        frames: List<Bitmap>,
+        isTeleOrZoom: Boolean
+    ): Bitmap {
+        if (frames.isEmpty()) throw IllegalArgumentException("Nessun frame nella raffica")
+        val base = frames.first()
+        if (frames.size == 1) return base
+
+        val w = base.width
+        val h = base.height
+        val nPixels = w * h
+        val basePx = IntArray(nPixels)
+        base.getPixels(basePx, 0, w, 0, 0, w, h)
+
+        val baseR = FloatArray(nPixels)
+        val baseG = FloatArray(nPixels)
+        val baseB = FloatArray(nPixels)
+        val baseY = FloatArray(nPixels)
+        for (i in 0 until nPixels) {
+            val c = basePx[i]
+            val r = ((c ushr 16) and 0xFF).toFloat()
+            val g = ((c ushr 8) and 0xFF).toFloat()
+            val b = (c and 0xFF).toFloat()
+            baseR[i] = r
+            baseG[i] = g
+            baseB[i] = b
+            baseY[i] = 0.299f * r + 0.587f * g + 0.114f * b
+        }
+
+        val accR = FloatArray(nPixels) { baseR[it] }
+        val accG = FloatArray(nPixels) { baseG[it] }
+        val accB = FloatArray(nPixels) { baseB[it] }
+        val accW = FloatArray(nPixels) { 1.0f }
+
+        val maxShift = if (isTeleOrZoom) 8 else 6
+        val step = if (nPixels > 8_000_000) 4 else 2
+
+        for (fIdx in 1 until frames.size) {
+            val cand = frames[fIdx]
+            if (cand.width != w || cand.height != h) continue
+            val candPx = IntArray(nPixels)
+            cand.getPixels(candPx, 0, w, 0, 0, w, h)
+
+            val candR = FloatArray(nPixels)
+            val candG = FloatArray(nPixels)
+            val candB = FloatArray(nPixels)
+            val candY = FloatArray(nPixels)
+            for (i in 0 until nPixels) {
+                val c = candPx[i]
+                val r = ((c ushr 16) and 0xFF).toFloat()
+                val g = ((c ushr 8) and 0xFF).toFloat()
+                val b = (c and 0xFF).toFloat()
+                candR[i] = r
+                candG[i] = g
+                candB[i] = b
+                candY[i] = 0.299f * r + 0.587f * g + 0.114f * b
+            }
+
+            // Stima globale/regionale dello spostamento tramite griglia di blocchi
+            var bestDx = 0
+            var bestDy = 0
+            var bestSad = Long.MAX_VALUE
+
+            val yStart = (h * 0.2f).toInt().coerceAtLeast(maxShift + 8)
+            val yEnd = (h * 0.8f).toInt().coerceAtMost(h - maxShift - 8)
+            val xStart = (w * 0.2f).toInt().coerceAtLeast(maxShift + 8)
+            val xEnd = (w * 0.8f).toInt().coerceAtMost(w - maxShift - 8)
+
+            var dy = -maxShift
+            while (dy <= maxShift) {
+                var dx = -maxShift
+                while (dx <= maxShift) {
+                    var sad = 0L
+                    var yy = yStart
+                    while (yy < yEnd) {
+                        val rowBase = yy * w
+                        val rowCand = (yy + dy) * w
+                        var xx = xStart
+                        while (xx < xEnd) {
+                            val diff = abs(baseY[rowBase + xx] - candY[rowCand + xx + dx]).toInt()
+                            sad += diff.toLong()
+                            xx += step * 3
+                        }
+                        yy += step * 3
+                    }
+                    if (sad < bestSad) {
+                        bestSad = sad
+                        bestDx = dx
+                        bestDy = dy
+                    }
+                    dx += 2
+                }
+                dy += 2
+            }
+
+            // Fusione ponderata con anti-ghosting per pixel (riduce peso dove c'è movimento locale)
+            val ghostThreshold = if (isTeleOrZoom) 22f else 18f
+            for (y in 0 until h) {
+                val sy = (y + bestDy).coerceIn(0, h - 1)
+                val rowDst = y * w
+                val rowSrc = sy * w
+                for (x in 0 until w) {
+                    val sx = (x + bestDx).coerceIn(0, w - 1)
+                    val dstIdx = rowDst + x
+                    val srcIdx = rowSrc + sx
+
+                    val lumaDiff = abs(baseY[dstIdx] - candY[srcIdx])
+                    val chromaDiff = (abs(baseR[dstIdx] - candR[srcIdx]) +
+                        abs(baseB[dstIdx] - candB[srcIdx])) * 0.35f
+                    val motionErr = lumaDiff + chromaDiff
+
+                    val weight = if (motionErr >= ghostThreshold) {
+                        0.08f
+                    } else {
+                        val factor = 1.0f - (motionErr / ghostThreshold)
+                        (0.15f + 0.70f * factor * factor).coerceIn(0.08f, 0.85f)
+                    }
+
+                    accR[dstIdx] += candR[srcIdx] * weight
+                    accG[dstIdx] += candG[srcIdx] * weight
+                    accB[dstIdx] += candB[srcIdx] * weight
+                    accW[dstIdx] += weight
+                }
+            }
+        }
+
+        val outPx = IntArray(nPixels)
+        for (i in 0 until nPixels) {
+            val invW = 1.0f / accW[i].coerceAtLeast(1.0f)
+            val r = (accR[i] * invW).toInt().coerceIn(0, 255)
+            val g = (accG[i] * invW).toInt().coerceIn(0, 255)
+            val b = (accB[i] * invW).toInt().coerceIn(0, 255)
+            outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+
+        val mergedBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        mergedBmp.setPixels(outPx, 0, w, 0, 0, w, h)
+        val finished = shadowAwareFinish(mergedBmp, isTele = isTeleOrZoom)
+        if (finished !== mergedBmp && !mergedBmp.isRecycled) mergedBmp.recycle()
+        return finished
+    }
+
+    data class SmartBurstResult(
+        val bitmap: Bitmap,
+        val usedFrames: Int,
+        val rejectedFrames: Int,
+        val diagSummary: String
+    )
+
+    private fun computeLaplacianSharpness(yArr: FloatArray, w: Int, h: Int): Float {
+        var sum = 0.0
+        var count = 0
+        val step = if (w * h > 6_000_000) 4 else 2
+        var y = 2
+        while (y < h - 2) {
+            val row = y * w
+            var x = 2
+            while (x < w - 2) {
+                val idx = row + x
+                val lap = abs(4f * yArr[idx] - yArr[idx - 1] - yArr[idx + 1] - yArr[idx - w] - yArr[idx + w])
+                sum += lap
+                count++
+                x += step
+            }
+            y += step
+        }
+        return if (count > 0) (sum / count).toFloat() else 0f
+    }
+
+    /**
+     * v41 Smart Multi-Frame:
+     * Valuta nitidezza (Laplaciano su luminanza) e disallineamento rispetto al frame base,
+     * scarta frame troppo sfocati/mossi e fonde i frame validi preservando le alte luci.
+     */
+    fun mergeSmartBurstWithHighlights(
+        frames: List<Bitmap>,
+        isTeleOrZoom: Boolean
+    ): SmartBurstResult {
+        if (frames.isEmpty()) throw IllegalArgumentException("Nessun frame nella raffica")
+        val base = frames.first()
+        if (frames.size == 1) {
+            return SmartBurstResult(
+                bitmap = base,
+                usedFrames = 1,
+                rejectedFrames = 0,
+                diagSummary = "MF=1/1 (singolo)"
+            )
+        }
+
+        val w = base.width
+        val h = base.height
+        val nPixels = w * h
+        val basePx = IntArray(nPixels)
+        base.getPixels(basePx, 0, w, 0, 0, w, h)
+
+        val baseR = FloatArray(nPixels)
+        val baseG = FloatArray(nPixels)
+        val baseB = FloatArray(nPixels)
+        val baseY = FloatArray(nPixels)
+        for (i in 0 until nPixels) {
+            val c = basePx[i]
+            val r = ((c ushr 16) and 0xFF).toFloat()
+            val g = ((c ushr 8) and 0xFF).toFloat()
+            val b = (c and 0xFF).toFloat()
+            baseR[i] = r
+            baseG[i] = g
+            baseB[i] = b
+            baseY[i] = 0.299f * r + 0.587f * g + 0.114f * b
+        }
+
+        val baseSharp = computeLaplacianSharpness(baseY, w, h).coerceAtLeast(0.5f)
+        val accR = FloatArray(nPixels) { baseR[it] }
+        val accG = FloatArray(nPixels) { baseG[it] }
+        val accB = FloatArray(nPixels) { baseB[it] }
+        val accW = FloatArray(nPixels) { 1.0f }
+
+        var usedCount = 1
+        var rejectedCount = 0
+        val maxShift = if (isTeleOrZoom) 8 else 6
+        val step = if (nPixels > 8_000_000) 4 else 2
+
+        for (fIdx in 1 until frames.size) {
+            val cand = frames[fIdx]
+            if (cand.width != w || cand.height != h) {
+                rejectedCount++
+                continue
+            }
+            val candPx = IntArray(nPixels)
+            cand.getPixels(candPx, 0, w, 0, 0, w, h)
+
+            val candR = FloatArray(nPixels)
+            val candG = FloatArray(nPixels)
+            val candB = FloatArray(nPixels)
+            val candY = FloatArray(nPixels)
+            for (i in 0 until nPixels) {
+                val c = candPx[i]
+                val r = ((c ushr 16) and 0xFF).toFloat()
+                val g = ((c ushr 8) and 0xFF).toFloat()
+                val b = (c and 0xFF).toFloat()
+                candR[i] = r
+                candG[i] = g
+                candB[i] = b
+                candY[i] = 0.299f * r + 0.587f * g + 0.114f * b
+            }
+
+            // Filtro anti-sfocatura: scarta frame con nitidezza troppo inferiore al base
+            val candSharp = computeLaplacianSharpness(candY, w, h)
+            val minSharpRatio = if (isTeleOrZoom) 0.62f else 0.55f
+            if (candSharp < baseSharp * minSharpRatio) {
+                rejectedCount++
+                continue
+            }
+
+            var bestDx = 0
+            var bestDy = 0
+            var bestSad = Long.MAX_VALUE
+
+            val yStart = (h * 0.2f).toInt().coerceAtLeast(maxShift + 8)
+            val yEnd = (h * 0.8f).toInt().coerceAtMost(h - maxShift - 8)
+            val xStart = (w * 0.2f).toInt().coerceAtLeast(maxShift + 8)
+            val xEnd = (w * 0.8f).toInt().coerceAtMost(w - maxShift - 8)
+
+            var dy = -maxShift
+            while (dy <= maxShift) {
+                var dx = -maxShift
+                while (dx <= maxShift) {
+                    var sad = 0L
+                    var yy = yStart
+                    while (yy < yEnd) {
+                        val rowBase = yy * w
+                        val rowCand = (yy + dy) * w
+                        var xx = xStart
+                        while (xx < xEnd) {
+                            sad += abs(baseY[rowBase + xx] - candY[rowCand + xx + dx]).toLong()
+                            xx += step * 3
+                        }
+                        yy += step * 3
+                    }
+                    if (sad < bestSad) {
+                        bestSad = sad
+                        bestDx = dx
+                        bestDy = dy
+                    }
+                    dx += 2
+                }
+                dy += 2
+            }
+
+            usedCount++
+            val ghostThreshold = if (isTeleOrZoom) 22f else 18f
+            for (y in 0 until h) {
+                val sy = (y + bestDy).coerceIn(0, h - 1)
+                val rowDst = y * w
+                val rowSrc = sy * w
+                for (x in 0 until w) {
+                    val sx = (x + bestDx).coerceIn(0, w - 1)
+                    val dstIdx = rowDst + x
+                    val srcIdx = rowSrc + sx
+
+                    val lumaDiff = abs(baseY[dstIdx] - candY[srcIdx])
+                    val chromaDiff = (abs(baseR[dstIdx] - candR[srcIdx]) +
+                        abs(baseB[dstIdx] - candB[srcIdx])) * 0.35f
+                    val motionErr = lumaDiff + chromaDiff
+
+                    var weight = if (motionErr >= ghostThreshold) {
+                        0.06f
+                    } else {
+                        val factor = 1.0f - (motionErr / ghostThreshold)
+                        (0.15f + 0.72f * factor * factor).coerceIn(0.06f, 0.87f)
+                    }
+
+                    // Recupero alte luci: se il frame base è saturo (Y > 235) e il candidato è più scuro,
+                    // aumenta leggermente il peso del candidato per preservare dettagli nelle alte luci
+                    if (baseY[dstIdx] > 235f && candY[srcIdx] < baseY[dstIdx] - 8f) {
+                        weight = (weight + 0.25f).coerceAtMost(0.95f)
+                    }
+
+                    accR[dstIdx] += candR[srcIdx] * weight
+                    accG[dstIdx] += candG[srcIdx] * weight
+                    accB[dstIdx] += candB[srcIdx] * weight
+                    accW[dstIdx] += weight
+                }
+            }
+        }
+
+        val outPx = IntArray(nPixels)
+        for (i in 0 until nPixels) {
+            val invW = 1.0f / accW[i].coerceAtLeast(1.0f)
+            val r = (accR[i] * invW).toInt().coerceIn(0, 255)
+            val g = (accG[i] * invW).toInt().coerceIn(0, 255)
+            val b = (accB[i] * invW).toInt().coerceIn(0, 255)
+            outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+
+        val mergedBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        mergedBmp.setPixels(outPx, 0, w, 0, 0, w, h)
+        val finished = shadowAwareFinish(mergedBmp, isTele = isTeleOrZoom)
+        if (finished !== mergedBmp && !mergedBmp.isRecycled) mergedBmp.recycle()
+
+        val diag = "MF=$usedCount/${frames.size} (scarti=$rejectedCount)"
+        return SmartBurstResult(
+            bitmap = finished,
+            usedFrames = usedCount,
+            rejectedFrames = rejectedCount,
+            diagSummary = diag
+        )
+    }
 }

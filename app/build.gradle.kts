@@ -12,8 +12,8 @@ android {
         applicationId = "com.reno14.freshcam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 44
-        versionName = "38.0.0-fix-64mb-loader"
+        versionCode = 47
+        versionName = "41.0.0-smart-burst-diag"
     }
 
     buildTypes {

@@ -1489,17 +1489,34 @@ class FreshCameraEngine(
                             onStatus("Elaborazione AI Locale GPU...")
                         }
 
-                        enqueueFastSingleFrameProcessing(
-                            jpegBytes = rawJpegBytes,
-                            fallbackBmp = fallbackBmp,
-                            rotationDegrees = deg,
-                            snapshot = snapshot,
-                            digitalExtraZoom = digitalExtraZoom,
-                            capturedLocation = capturedLocation,
-                            onCaptureUnlocked = onCaptureUnlocked,
-                            onBackgroundQueueChanged = onBackgroundQueueChanged,
-                            onResult = onResult
-                        )
+                        val useBurstFusion = snapshot.captureFormat == CaptureFormat.NORMAL &&
+                            (snapshot.aiPreset.isEnabled || snapshot.displayZoom >= 3.45f)
+
+                        if (useBurstFusion && rawJpegBytes != null) {
+                            enqueueMultiFrameBurstProcessing(
+                                cap = cap,
+                                firstJpegBytes = rawJpegBytes,
+                                firstRotationDegrees = deg,
+                                snapshot = snapshot,
+                                digitalExtraZoom = digitalExtraZoom,
+                                capturedLocation = capturedLocation,
+                                onCaptureUnlocked = onCaptureUnlocked,
+                                onBackgroundQueueChanged = onBackgroundQueueChanged,
+                                onResult = onResult
+                            )
+                        } else {
+                            enqueueFastSingleFrameProcessing(
+                                jpegBytes = rawJpegBytes,
+                                fallbackBmp = fallbackBmp,
+                                rotationDegrees = deg,
+                                snapshot = snapshot,
+                                digitalExtraZoom = digitalExtraZoom,
+                                capturedLocation = capturedLocation,
+                                onCaptureUnlocked = onCaptureUnlocked,
+                                onBackgroundQueueChanged = onBackgroundQueueChanged,
+                                onResult = onResult
+                            )
+                        }
                     }
 
                     override fun onError(exception: ImageCaptureException) {
@@ -1632,6 +1649,185 @@ class FreshCameraEngine(
                 ContextCompat.getMainExecutor(context).execute {
                     onBackgroundQueueChanged(left)
                     if (!snapshot.backgroundProcessingEnabled) onCaptureUnlocked()
+                }
+            }
+        }
+    }
+
+
+    private fun enqueueMultiFrameBurstProcessing(
+        cap: ImageCapture,
+        firstJpegBytes: ByteArray,
+        firstRotationDegrees: Int,
+        snapshot: FreshCamState,
+        digitalExtraZoom: Float,
+        capturedLocation: Location?,
+        onCaptureUnlocked: () -> Unit,
+        onBackgroundQueueChanged: (Int) -> Unit,
+        onResult: (uriString: String?, message: String) -> Unit
+    ) {
+        val queueSize = pendingBgJobs.incrementAndGet()
+        ContextCompat.getMainExecutor(context).execute {
+            onBackgroundQueueChanged(queueSize)
+        }
+
+        val extraTarget = 2
+        val extraFrames = java.util.Collections.synchronizedList(mutableListOf<Pair<ByteArray, Int>>())
+        val extraLatch = java.util.concurrent.CountDownLatch(extraTarget)
+
+        fun triggerExtraFrame(index: Int) {
+            if (index >= extraTarget) return
+            mainHandler.postDelayed({
+                try {
+                    cap.takePicture(
+                        backgroundProcessor,
+                        object : ImageCapture.OnImageCapturedCallback() {
+                            override fun onCaptureSuccess(proxy: ImageProxy) {
+                                try {
+                                    if (proxy.format == ImageFormat.JPEG) {
+                                        val buf = proxy.planes[0].buffer
+                                        val arr = ByteArray(buf.remaining())
+                                        buf.get(arr)
+                                        extraFrames.add(arr to proxy.imageInfo.rotationDegrees)
+                                    }
+                                } catch (_: Throwable) {
+                                } finally {
+                                    try { proxy.close() } catch (_: Throwable) {}
+                                    extraLatch.countDown()
+                                    if (index + 1 < extraTarget) {
+                                        triggerExtraFrame(index + 1)
+                                    }
+                                }
+                            }
+
+                            override fun onError(exception: ImageCaptureException) {
+                                extraLatch.countDown()
+                                if (index + 1 < extraTarget) {
+                                    triggerExtraFrame(index + 1)
+                                }
+                            }
+                        }
+                    )
+                } catch (_: Throwable) {
+                    extraLatch.countDown()
+                }
+            }, 90L)
+        }
+
+        triggerExtraFrame(0)
+
+        backgroundProcessor.execute {
+            var mergedSource: Bitmap? = null
+            var resultBmp: Bitmap? = null
+            try {
+                extraLatch.await(1800L, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+                val exifMap = extractExifMapFromBytes(firstJpegBytes)
+                val allPayloads = mutableListOf(firstJpegBytes to firstRotationDegrees)
+                allPayloads.addAll(extraFrames)
+
+                val decodedList = mutableListOf<Bitmap>()
+                for ((bytes, rot) in allPayloads.take(3)) {
+                    val rawBmp = decodeBoundedBitmap(bytes, maxSide = 4000) ?: continue
+                    val rotBmp = rotate(rawBmp, rot)
+                    if (rotBmp !== rawBmp && !rawBmp.isRecycled) rawBmp.recycle()
+                    if (decodedList.isNotEmpty()) {
+                        val refW = decodedList.first().width
+                        val refH = decodedList.first().height
+                        if (rotBmp.width != refW || rotBmp.height != refH) {
+                            val scaled = Bitmap.createScaledBitmap(rotBmp, refW, refH, true)
+                            if (scaled !== rotBmp && !rotBmp.isRecycled) rotBmp.recycle()
+                            decodedList.add(scaled)
+                            continue
+                        }
+                    }
+                    decodedList.add(rotBmp)
+                }
+
+                if (decodedList.isEmpty()) {
+                    ContextCompat.getMainExecutor(context).execute {
+                        onResult(null, "Errore decodifica raffica Multi-Frame")
+                    }
+                    return@execute
+                }
+
+                val isZoomOrTele = snapshot.displayZoom >= 3.45f || snapshot.activeLens == LensType.TELE_50MP
+                val smartRes = if (decodedList.size > 1) {
+                    rawEngine.mergeSmartBurstWithHighlights(decodedList, isTeleOrZoom = isZoomOrTele)
+                } else {
+                    RawMultiFrameEngine.SmartBurstResult(
+                        bitmap = decodedList.first(),
+                        usedFrames = 1,
+                        rejectedFrames = 0,
+                        diagSummary = "MF=1/1"
+                    )
+                }
+                val usedCount = smartRes.usedFrames
+                mergedSource = smartRes.bitmap
+                Log.i(
+                    "Reno14FreshCam",
+                    "Diag v41 | zoom=${String.format(Locale.US, "%.1fx", snapshot.displayZoom)} lens=${snapshot.activeLens} ai=${snapshot.aiPreset.name} ${smartRes.diagSummary}"
+                )
+
+                for (bmp in decodedList) {
+                    if (bmp !== mergedSource && !bmp.isRecycled) bmp.recycle()
+                }
+
+                val outcome = neuralEngine.processSingleFrame(
+                    sourceFrame = mergedSource,
+                    rotationDegrees = 0,
+                    profile = snapshot.profile,
+                    profileIntensity = snapshot.profileIntensity,
+                    brightnessBoost = snapshot.brightnessBoost,
+                    aiPreset = snapshot.aiPreset,
+                    activeHardwareExtension = snapshot.activeHardwareExtension,
+                    activeLens = snapshot.activeLens,
+                    displayZoom = snapshot.displayZoom,
+                    digitalExtraZoom = digitalExtraZoom,
+                    cloudEndpointUrl = snapshot.cloudEndpointUrl,
+                    cloudApiKey = snapshot.cloudApiKey,
+                    postSavePolish = snapshot.postSavePolishEnabled
+                )
+
+                resultBmp = outcome.bitmap
+                if (resultBmp !== mergedSource && !mergedSource.isRecycled) {
+                    mergedSource.recycle()
+                    mergedSource = null
+                }
+
+                val uri = saveBitmapAsLightweightJpeg(
+                    bitmap = resultBmp,
+                    snapshot = snapshot,
+                    rawMeta = null,
+                    exifMap = exifMap,
+                    capturedLocation = capturedLocation
+                )
+
+                val gpsNote = if (capturedLocation != null) " · GPS" else ""
+                val mfTag = if (usedCount > 1) "MF ${usedCount}x(sc:${smartRes.rejectedFrames}) + " else ""
+                val msg = if (uri != null) {
+                    "Salvata: $mfTag${outcome.modeApplied}$gpsNote"
+                } else {
+                    "Errore salvataggio in Galleria"
+                }
+
+                ContextCompat.getMainExecutor(context).execute {
+                    onResult(uri, msg)
+                }
+            } catch (t: Throwable) {
+                Log.e("Reno14FreshCam", "Errore Multi-Frame v40", t)
+                ContextCompat.getMainExecutor(context).execute {
+                    onResult(null, "Errore Multi-Frame: ${t.localizedMessage}")
+                }
+            } finally {
+                try {
+                    if (mergedSource != null && !mergedSource.isRecycled) mergedSource.recycle()
+                    if (resultBmp != null && !resultBmp.isRecycled) resultBmp.recycle()
+                } catch (_: Throwable) {
+                }
+                val left = pendingBgJobs.decrementAndGet().coerceAtLeast(0)
+                ContextCompat.getMainExecutor(context).execute {
+                    onBackgroundQueueChanged(left)
                 }
             }
         }
