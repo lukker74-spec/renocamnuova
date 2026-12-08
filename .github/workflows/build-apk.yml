@@ -1,4 +1,4 @@
-name: Build Reno14 FreshCam v37 Safe MTK & Capture Lock Fix APK
+name: Build Reno14 FreshCam v38 Dual SR 64MB Loader Fix APK
 
 on:
   push:
@@ -42,13 +42,23 @@ jobs:
               "https://huggingface.co/qualcomm/Real-ESRGAN-General-x4v3/resolve/1c35aaef5f4c057eb07da23bd68a09e03cca928a/Real-ESRGAN-General-x4v3.tflite" \
               -o app/src/main/assets/pl_f28b5.tflite
           fi
-          curl -fSL --retry 3 --retry-delay 2 \
+          if ! curl -fSL --retry 3 --retry-delay 2 \
             "https://huggingface.co/qualcomm/Real-ESRGAN-x4plus/resolve/main/Real-ESRGAN-x4plus.tflite" \
-            -o app/src/main/assets/realesrgan_x4plus_64mb.tflite || true
-          ls -lh app/src/main/assets/pl_f28b5.tflite app/src/main/assets/realesrgan_x4plus_64mb.tflite || true
-          SIZE=$(stat -c%s app/src/main/assets/pl_f28b5.tflite)
-          if [ "$SIZE" -lt 1000000 ]; then
-            echo "ERRORE: file modello 3.5MB troppo piccolo ($SIZE bytes)."
+            -o app/src/main/assets/realesrgan_x4plus_64mb.tflite; then
+            echo "Fallback mirror per Real-ESRGAN-x4plus 64MB..."
+            curl -fSL --retry 3 --retry-delay 2 \
+              "https://huggingface.co/webnn/Real-ESRGAN-x4plus/resolve/main/tflite/Real-ESRGAN-x4plus.tflite" \
+              -o app/src/main/assets/realesrgan_x4plus_64mb.tflite
+          fi
+          ls -lh app/src/main/assets/pl_f28b5.tflite app/src/main/assets/realesrgan_x4plus_64mb.tflite
+          SIZE_3MB=$(stat -c%s app/src/main/assets/pl_f28b5.tflite)
+          SIZE_64MB=$(stat -c%s app/src/main/assets/realesrgan_x4plus_64mb.tflite)
+          if [ "$SIZE_3MB" -lt 1000000 ]; then
+            echo "ERRORE: modello 3.5MB non valido ($SIZE_3MB bytes)."
+            exit 1
+          fi
+          if [ "$SIZE_64MB" -lt 10000000 ]; then
+            echo "ERRORE: modello 64MB non scaricato correttamente ($SIZE_64MB bytes)."
             exit 1
           fi
 
@@ -70,12 +80,12 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Debug APK (v37)
+      - name: Build Debug APK (v38)
         working-directory: ${{ steps.find_dir.outputs.dir }}
         run: gradle assembleDebug --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Reno14-FreshCam-v37-SafeMtkAndCaptureLockFix-APK
+          name: Reno14-FreshCam-v38-Fix64MbLoader-APK
           path: ${{ steps.find_dir.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
