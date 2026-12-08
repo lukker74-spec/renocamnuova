@@ -89,7 +89,7 @@ class TfliteSuperResRunner(
         return try {
             val cacheDir = File(context.cacheDir, "sr_models").apply { mkdirs() }
             val cachedFile = File(cacheDir, name)
-            if (!cachedFile.exists() || cachedFile.length() < 64L) {
+            if (!cachedFile.exists() || cachedFile.length() < 500_000L) {
                 context.assets.open(name).use { input ->
                     FileOutputStream(cachedFile).use { output ->
                         val buf = ByteArray(65536)
@@ -102,7 +102,7 @@ class TfliteSuperResRunner(
                     }
                 }
             }
-            if (!cachedFile.exists() || cachedFile.length() < 64L) {
+            if (!cachedFile.exists() || cachedFile.length() < 500_000L) {
                 lastError = "$name:file_vuoto"
                 return null
             }
@@ -120,7 +120,7 @@ class TfliteSuperResRunner(
 
     private fun getOrLoadModel(targetAsset: String): LoadedModel? {
         return synchronized(lock) {
-            if (loadedAssetName != targetAsset && loadedModel != null) {
+            if (loadedAssetName != targetAsset) {
                 try { loadedModel?.interpreter?.close() } catch (_: Throwable) {}
                 try { loadedModel?.gpuDelegate?.close() } catch (_: Throwable) {}
                 loadedModel = null
@@ -183,7 +183,7 @@ class TfliteSuperResRunner(
                         }
                         Interpreter(mapped, fallbackOpts)
                     } catch (t: Throwable) {
-                        lastError = "$modelAsset:${t.javaClass.simpleName}:${(t.message ?: "init").take(32)}"
+                        lastError = "$targetAsset:${t.javaClass.simpleName}:${(t.message ?: "init").take(36)}"
                         Log.e(TAG, "Errore init Interpreter $modelAsset", t)
                         return@synchronized null
                     }

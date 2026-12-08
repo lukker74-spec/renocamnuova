@@ -1204,7 +1204,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("Impostazioni Foto, MTK HW & LiteRT GPU (v37)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Impostazioni Foto, MTK HW & LiteRT GPU (v38)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     val vendorReport = remember(engine) { engine.inspectVendorTags() }
                     Text("Vendor tags: $vendorReport", fontSize = 10.sp, color = Color(0xFFFFD54F))
                     Spacer(modifier = Modifier.height(4.dp))
