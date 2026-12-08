@@ -281,30 +281,27 @@ class FreshCameraEngine(
         try {
             val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
             val chars = manager.getCameraCharacteristics(cameraId)
-            val available = chars.availableCaptureRequestKeys.mapNotNull { it.name }.toSet()
+            val availableKeys = chars.availableCaptureRequestKeys
 
-            fun setIntTagIfAvailable(tagName: String, value: Int) {
-                if (!available.contains(tagName)) return
+            fun tryApplyTag(tagName: String, intVal: Int) {
+                val matched = availableKeys.firstOrNull { it.name == tagName } ?: return
                 try {
                     @Suppress("UNCHECKED_CAST")
-                    val key = CaptureRequest.Key(tagName, Int::class.javaObjectType)
-                    cExt.setCaptureRequestOption(key, value)
+                    val typedKey = matched as CaptureRequest.Key<Any>
+                    cExt.setCaptureRequestOption(typedKey, Integer.valueOf(intVal))
                 } catch (t: Throwable) {
-                    Log.w("Reno14FreshCam", "MTK tag $tagName (Int) ignorato: ${t.message}")
+                    Log.w("Reno14FreshCam", "MTK tag $tagName su ID$cameraId saltato in sicurezza: ${t.message}")
                 }
             }
 
-            // com.mediatek.hdrfeature.hdrMode: 1 = ON / 2 = AUTO
-            setIntTagIfAvailable("com.mediatek.hdrfeature.hdrMode", 2)
-            setIntTagIfAvailable("com.mediatek.hdrfeature.SessionParamhdrMode", 2)
-            // com.mediatek.mfnrfeature.mfbmode: 1 = MFLL (Multi-Frame Noise Reduction)
-            setIntTagIfAvailable("com.mediatek.mfnrfeature.mfbmode", 1)
-            // com.mediatek.mfnrfeature.aismode: 1 = AI Image Stabilization ON
-            setIntTagIfAvailable("com.mediatek.mfnrfeature.aismode", 1)
-            // com.mediatek.mfnrfeature.dozipwithbss: 1 = BSS frame selection enabled
-            setIntTagIfAvailable("com.mediatek.mfnrfeature.dozipwithbss", 1)
+            // v37: Iniezione sicura e non bloccante dei vendor tags MediaTek su ID0 e Tele
+            tryApplyTag("com.mediatek.hdrfeature.hdrMode", 2)
+            tryApplyTag("com.mediatek.hdrfeature.SessionParamhdrMode", 2)
+            tryApplyTag("com.mediatek.mfnrfeature.mfbmode", 1)
+            tryApplyTag("com.mediatek.mfnrfeature.aismode", 1)
+            tryApplyTag("com.mediatek.mfnrfeature.dozipwithbss", 1)
         } catch (t: Throwable) {
-            Log.w("Reno14FreshCam", "Iniezione MTK vendor tags saltata: ${t.message}")
+            Log.w("Reno14FreshCam", "Iniezione MTK vendor tags su ID$cameraId ignorata: ${t.message}")
         }
     }
 
@@ -1424,14 +1421,18 @@ class FreshCameraEngine(
             digitalExtraZoom <= 1.03f
 
         val completed = AtomicBoolean(false)
-        val watchdog = Runnable {
+        lateinit var watchdog: Runnable
+        watchdog = Runnable {
             if (completed.compareAndSet(false, true)) {
+                Log.w("Reno14FreshCam", "Watchdog 6s: scatto bloccato, sblocco e ripristino sessione")
                 onCaptureUnlocked()
-                onResult(null, "Timeout scatto: ripristino fotocamera...")
-                rebindLastPreview(forceRebind = true)
+                onResult(null, "Scatto bloccato: sbloccato e ripristinato")
+                if (!isBinding.get()) {
+                    rebindLastPreview(forceRebind = true)
+                }
             }
         }
-        mainHandler.postDelayed(watchdog, 8000L)
+        mainHandler.postDelayed(watchdog, 6000L)
 
         try {
             cap.takePicture(
@@ -1477,7 +1478,8 @@ class FreshCameraEngine(
 
                         if (rawJpegBytes == null && fallbackBmp == null) {
                             onCaptureUnlocked()
-                            onResult(null, "Errore acquisizione immagine dal sensore")
+                            onResult(null, "Errore acquisizione immagine: ripristino...")
+                            if (!isBinding.get()) rebindLastPreview(forceRebind = true)
                             return
                         }
 
@@ -1503,16 +1505,20 @@ class FreshCameraEngine(
                     override fun onError(exception: ImageCaptureException) {
                         if (!completed.compareAndSet(false, true)) return
                         mainHandler.removeCallbacks(watchdog)
+                        Log.e("Reno14FreshCam", "onError scatto", exception)
                         onCaptureUnlocked()
-                        onResult(null, "Errore scatto: ${exception.message}")
+                        onResult(null, "Errore scatto: ripristino fotocamera...")
+                        if (!isBinding.get()) rebindLastPreview(forceRebind = true)
                     }
                 }
             )
         } catch (t: Throwable) {
             if (completed.compareAndSet(false, true)) {
                 mainHandler.removeCallbacks(watchdog)
+                Log.e("Reno14FreshCam", "Eccezione avvio scatto", t)
                 onCaptureUnlocked()
-                onResult(null, "Errore avvio scatto: ${t.localizedMessage}")
+                onResult(null, "Errore avvio scatto: ripristino...")
+                if (!isBinding.get()) rebindLastPreview(forceRebind = true)
             }
         }
     }
